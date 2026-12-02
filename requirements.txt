@@ -1,6 +1,0 @@
-requests
-pynetbox
-rich
-os
-dotenv
-logging
