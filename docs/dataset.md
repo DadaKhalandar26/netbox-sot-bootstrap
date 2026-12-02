@@ -349,8 +349,8 @@ The `prefix_scoped_new.csv` and `prefixes_with_vlan_new.csv` files have blank `s
 
 ```bash
 # Query site IDs from NetBox
-curl -H "Authorization: Token YOUR_TOKEN" \
-  https://your-netbox-instance/api/dcim/sites/ | jq '.results[] | {name, id}'
+curl -H "Authorization: Token $NETBOX_TOKEN" \
+  "$NETBOX_URL/api/dcim/sites/" | jq '.results[] | {name, id}'
 
 # Update scope_id in CSV files (manual or scripted)
 # scope_id should match the site's NetBox ID
