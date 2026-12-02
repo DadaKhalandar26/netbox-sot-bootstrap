@@ -2,7 +2,7 @@
 
 ## Overview
 
-This directory contains enterprise-grade static inventory data designed to bootstrap and maintain a production-ready NetBox Source of Truth (SoT) implementation. The dataset simulates a real-world, globally distributed infrastructure spanning 59 sites across 12 regions, 250+ locations, 350+ physical devices, and 60 virtual machines.
+This directory contains a synthetic enterprise inventory dataset for bootstrapping a NetBox Source of Truth (SoT) in a lab. The dataset simulates a real-world, globally distributed infrastructure spanning 59 sites across 12 regions, 250+ locations, 350+ physical devices, and 60 virtual machines.
 
 **Purpose:** Establish a scalable, automation-ready inventory foundation that enables network automation teams to pull, push, and sterilize data while maintaining intent-driven infrastructure configuration across the enterprise.
 
@@ -155,7 +155,7 @@ The enterprise footprint is organized across **12 regions** with **59 new sites*
 
 ## Naming Conventions
 
-All inventory data follows enterprise-grade standardized naming to ensure consistency and automation readiness.
+All inventory data follows a standardized naming scheme to ensure consistency and automation readiness.
 
 ### Site Naming
 
@@ -349,8 +349,8 @@ The `prefix_scoped_new.csv` and `prefixes_with_vlan_new.csv` files have blank `s
 
 ```bash
 # Query site IDs from NetBox
-curl -H "Authorization: Token YOUR_TOKEN" \
-  https://your-netbox-instance/api/dcim/sites/ | jq '.results[] | {name, id}'
+curl -H "Authorization: Token $NETBOX_TOKEN" \
+  "$NETBOX_URL/api/dcim/sites/" | jq '.results[] | {name, id}'
 
 # Update scope_id in CSV files (manual or scripted)
 # scope_id should match the site's NetBox ID
@@ -484,5 +484,5 @@ For additional resources:
 ---
 
 **Author:** Network Automation Team  
-**Status:** Production-Ready  
+**Status:** Lab dataset, work in progress  
 **Last Updated:** 2024

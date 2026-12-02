@@ -1,8 +1,22 @@
-env/
+# environments
+.venv/
 venv/
+env/
+.env
+
+# python build / tool caches
 __pycache__/
 *.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# runtime output
 logs/
+reports/
 secrets.yml
-.env
-test_log/
