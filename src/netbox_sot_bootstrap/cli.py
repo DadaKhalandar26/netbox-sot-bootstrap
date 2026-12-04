@@ -8,6 +8,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
+from netbox_sot_bootstrap import __version__
 from netbox_sot_bootstrap.engine import Action, FilePlan, LoadError, Plan, apply_changes, make_plan
 from netbox_sot_bootstrap.netbox import Api, NetBoxError, Settings, connect
 from netbox_sot_bootstrap.specs import SPECS
@@ -29,8 +30,21 @@ Verbose = Annotated[
 ]
 
 
+def _show_version(value: bool) -> None:
+    if value:
+        Console().print(f"netbox-sot {__version__}")
+        raise typer.Exit()
+
+
 @app.callback()
-def main() -> None:
+def main(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version", callback=_show_version, is_eager=True, help="Show the version and exit."
+        ),
+    ] = False,
+) -> None:
     """Validate and load a NetBox Source of Truth from version-controlled CSV data."""
 
 
@@ -133,14 +147,13 @@ def _print_plan(console: Console, plan: Plan, data_dir: Path, verbose: bool) -> 
     for pattern in plan.missing:
         console.print(f"[yellow]skipped:[/] no {pattern} file in {data_dir}")
 
+    # A data file that no spec reads (a new file, or a typo in a name) would be skipped silently.
     loaded = {path.name for file in plan.files for path in data_dir.glob(file.file)}
-    later = sorted(
+    unread = sorted(
         p.name for p in data_dir.iterdir() if p.suffix in {".csv", ".json"} and p.name not in loaded
     )
-    if later:
-        console.print(
-            f"not loaded yet: {len(later)} files from {later[0]} on (the loader grows file by file)"
-        )
+    if unread:
+        console.print(f"[yellow]not loaded:[/] no loader reads {', '.join(unread)}")
     console.print(
         f"Plan: [green]{plan.total(Action.CREATE)} to create[/], "
         f"[yellow]{plan.total(Action.UPDATE)} to update[/], "

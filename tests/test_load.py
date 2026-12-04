@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import importlib.metadata
 import shutil
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from counts import (
     updates_on_empty_netbox,
 )
 from fake_netbox import FakeNetBox
-from netbox_sot_bootstrap import cli
+from netbox_sot_bootstrap import __version__, cli
 from netbox_sot_bootstrap.engine import (
     BATCH_SIZE,
     CHANGELOG_MESSAGE,
@@ -773,11 +774,26 @@ def test_cli_plan(fake_connect: FakeNetBox, data_dir: Path) -> None:
     creates = sum(creates_on_empty_netbox(data_dir).values())
     updates = sum(updates_on_empty_netbox(data_dir).values())
     assert f"Plan: {creates} to create, {updates} to update" in result.output
-    assert "not loaded yet" not in result.output  # the loader covers every data file
+    assert "not loaded" not in result.output  # the loader covers every data file
     assert fake_connect.writes == 0
 
     result = runner.invoke(cli.app, ["plan", "-d", str(data_dir), "--detailed-exitcode"])
     assert result.exit_code == 2
+
+
+def test_cli_names_a_data_file_no_loader_reads(fake_connect: FakeNetBox, data_copy: Path) -> None:
+    (data_copy / "31_new_objects.csv").write_text("name\nX\n", "utf-8")
+    result = runner.invoke(cli.app, ["plan", "-d", str(data_copy)])
+    assert result.exit_code == 0, result.output
+    assert "not loaded: no loader reads 31_new_objects.csv" in result.output
+
+
+def test_cli_version() -> None:
+    result = runner.invoke(cli.app, ["--version"])
+    assert result.exit_code == 0
+    assert result.output.strip() == f"netbox-sot {__version__}"
+    # __init__.py and pyproject.toml must say the same version.
+    assert __version__ == importlib.metadata.version("netbox-sot-bootstrap")
 
 
 def test_cli_apply_asks_first(fake_connect: FakeNetBox, data_dir: Path) -> None:
