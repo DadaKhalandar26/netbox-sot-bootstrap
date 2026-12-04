@@ -208,6 +208,15 @@ GOOD_VM_ADDRESSES = [
     "VM-02,eth0,10.0.3.11/24,CORP,dhcp,,",
 ]
 
+WLAN_GROUPS_HEADER = "name,slug,description"
+WIRELESS_LANS_HEADER = "ssid,status,group,vlan,tenant,auth_type,auth_cipher"
+GOOD_WLAN_GROUPS = ["EMEA-Corporate-WLAN,emea-corp-wlan,", "EMEA-Guest-WLAN,emea-guest-wlan,"]
+GOOD_WIRELESS_LANS = [
+    "DC1-CORP-WIFI,active,EMEA-Corporate-WLAN,USERS-DC1,,wpa-enterprise,aes",
+    "BO1-GUEST-WIFI,active,EMEA-Guest-WLAN,USERS-BO1,,open,auto",
+    "LAB-WIFI,disabled,,,,,",  # group, VLAN and security are optional
+]
+
 # Files that point at sites, emptied by tests that shrink 05_sites.csv.
 SITE_DEPENDENT = {
     "07_locations.csv": LOCATIONS_HEADER,
@@ -226,6 +235,7 @@ SITE_DEPENDENT = {
     "24_device_mapping.csv": CLUSTER_HOSTS_HEADER,
     "25_virtual_machines.csv": VMS_HEADER,
     "26_vm_ip_assignment.csv": VM_ADDRESSES_HEADER,
+    "28_wireless_lans.csv": WIRELESS_LANS_HEADER,
 }
 
 
@@ -275,6 +285,8 @@ def dataset(tmp_path: Path) -> Path:
     write(tmp_path, "24_device_mapping.csv", CLUSTER_HOSTS_HEADER, GOOD_CLUSTER_HOSTS)
     write(tmp_path, "25_virtual_machines.csv", VMS_HEADER, GOOD_VMS)
     write(tmp_path, "26_vm_ip_assignment.csv", VM_ADDRESSES_HEADER, GOOD_VM_ADDRESSES)
+    write(tmp_path, "27_wlan_groups.csv", WLAN_GROUPS_HEADER, GOOD_WLAN_GROUPS)
+    write(tmp_path, "28_wireless_lans.csv", WIRELESS_LANS_HEADER, GOOD_WIRELESS_LANS)
     return tmp_path
 
 
@@ -330,6 +342,8 @@ def test_good_dataset_is_clean(dataset: Path) -> None:
         "24_device_mapping.csv": 1,
         "25_virtual_machines.csv": 2,
         "26_vm_ip_assignment.csv": 3,
+        "27_wlan_groups.csv": 2,
+        "28_wireless_lans.csv": 3,
     }
 
 
@@ -1025,6 +1039,8 @@ def test_prefix_vlan_must_be_in_the_sites_vlan_group(dataset: Path) -> None:
 def test_prefix_vlan_at_a_site_without_vlan_group(dataset: Path) -> None:
     write(dataset, "06_vlan_groups.csv", VLAN_GROUPS_HEADER, GOOD_VLAN_GROUPS[:1])
     write(dataset, "13_vlans.csv", VLANS_HEADER, GOOD_VLANS[:2])
+    without_bo1 = [row for row in GOOD_WIRELESS_LANS if "USERS-BO1" not in row]
+    write(dataset, "28_wireless_lans.csv", WIRELESS_LANS_HEADER, without_bo1)
     error = only_error(dataset)
     assert (error.line, error.column) == (4, "vlan")
     assert error.message == "site 'FR-PAR-BO1' has no VLAN group in 06_vlan_groups.csv"
@@ -1896,6 +1912,74 @@ def test_duplicate_address_check_is_per_vrf(dataset: Path) -> None:
     assert error.message.startswith("not inside any prefix")
 
 
+# --- wireless -------------------------------------------------------------------------------
+
+
+def write_wireless_lans(dataset: Path, *extra: str) -> None:
+    rows = [*GOOD_WIRELESS_LANS, *extra]
+    write(dataset, "28_wireless_lans.csv", WIRELESS_LANS_HEADER, rows)
+
+
+def wlan(
+    ssid: str = "NEW-WIFI",
+    status: str = "active",
+    group: str = "EMEA-Corporate-WLAN",
+    vlan: str = "VOICE-DC1",
+    auth_type: str = "wpa-enterprise",
+    cipher: str = "aes",
+) -> str:
+    """One 28_wireless_lans.csv row; by default a valid WPA-Enterprise network."""
+    return f"{ssid},{status},{group},{vlan},,{auth_type},{cipher}"
+
+
+@pytest.mark.parametrize(
+    ("row", "column", "message"),
+    [
+        (wlan(ssid="S" * 33), "ssid", "at most 32 characters"),
+        (wlan(status="up"), "status", "'deprecated'"),
+        (wlan(auth_type="wpa3"), "auth_type", "'wpa-enterprise'"),
+        (wlan(cipher="ccmp"), "auth_cipher", "'tkip'"),
+        (wlan(group="AMER-IoT-WLAN"), "group", "WLAN group is not defined in 27_wlan_groups.csv"),
+        (wlan(vlan="IOT-DC1"), "vlan", "VLAN is not defined in 13_vlans.csv"),
+        (
+            wlan(auth_type="open", cipher="aes"),
+            "auth_cipher",
+            "an open network has no encryption; use auto or leave it blank",
+        ),
+        (wlan(ssid="DC1-CORP-WIFI"), "ssid", "duplicate SSID, first used on line 2"),
+    ],
+)
+def test_wireless_lan_rules(dataset: Path, row: str, column: str, message: str) -> None:
+    write_wireless_lans(dataset, row)
+    error = only_error(dataset)
+    assert (error.file, error.line, error.column) == ("28_wireless_lans.csv", 5, column)
+    assert message in error.message
+
+
+def test_wireless_vlan_name_must_be_unique_across_vlan_groups(dataset: Path) -> None:
+    # USERS-DC1 also in BO1-VLANS: allowed for VLANs, but a WLAN can no longer find it by name.
+    write_vlans(dataset, "USERS-DC1,120,BO1-VLANS,Users,,active")
+    error = only_error(dataset)
+    assert (error.file, error.line, error.column) == ("28_wireless_lans.csv", 2, "vlan")
+    assert error.message == (
+        "VLAN name is used in 2 VLAN groups ('DC1-VLANS', 'BO1-VLANS'); "
+        "rename one so it can be found by name"
+    )
+
+
+def test_duplicate_wlan_group_slug(dataset: Path) -> None:
+    rows = [*GOOD_WLAN_GROUPS, "EMEA-IoT-WLAN,emea-corp-wlan,"]
+    write(dataset, "27_wlan_groups.csv", WLAN_GROUPS_HEADER, rows)
+    error = only_error(dataset)
+    assert (error.line, error.message) == (4, "duplicate WLAN group slug, first used on line 2")
+
+
+def test_missing_wlan_groups_file_does_not_cascade(dataset: Path) -> None:
+    (dataset / "27_wlan_groups.csv").unlink()
+    error = only_error(dataset)
+    assert (error.file, error.message) == ("27_wlan_groups.csv", "file not found")
+
+
 # --- command line ---------------------------------------------------------------------------
 
 runner = CliRunner()
@@ -1961,4 +2045,6 @@ def test_real_dataset_is_clean(data_dir: Path) -> None:
         "24_device_mapping.csv",
         "25_virtual_machines.csv",
         "26_vm_ip_assignment.csv",
+        "27_wlan_groups.csv",
+        "28_wireless_lans.csv",
     }

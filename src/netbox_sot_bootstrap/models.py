@@ -95,6 +95,12 @@ def _check_address(value: str) -> str:
 Address = Annotated[str, AfterValidator(_check_address)]
 IpStatus = Literal["active", "reserved", "deprecated", "dhcp", "slaac"]
 
+# Wireless.
+Ssid = Annotated[str, StringConstraints(min_length=1, max_length=32)]  # 802.11 caps SSIDs at 32
+WirelessLanStatus = Literal["active", "reserved", "disabled", "deprecated"]
+WirelessAuthType = Literal["open", "wep", "wpa-personal", "wpa-enterprise"]
+WirelessCipher = Literal["auto", "tkip", "aes"]
+
 # Virtualization. NetBox stores memory and disk in MB; vCPUs may be fractional.
 ClusterStatus = Literal["planned", "staging", "active", "decommissioning", "offline"]
 VCpus = Annotated[Decimal, Field(ge=Decimal("0.01"), max_digits=6, decimal_places=2)]
@@ -447,6 +453,23 @@ class VirtualMachineRow(Row):
     disk: Megabytes | None = None
     tenant: Name | None = None
     description: Description | None = None
+
+
+class WirelessLanGroupRow(Row):
+    # NetBox lets WLAN groups nest; the dataset does not use that, so there is no parent column.
+    name: Name
+    slug: Slug
+    description: Description | None = None
+
+
+class WirelessLanRow(Row):
+    ssid: Ssid
+    status: WirelessLanStatus
+    group: Name | None = None
+    vlan: VlanName | None = None  # found by name, which must be unique across VLAN groups
+    tenant: Name | None = None
+    auth_type: WirelessAuthType | None = None
+    auth_cipher: WirelessCipher | None = None
 
 
 class VmAddressRow(Row):

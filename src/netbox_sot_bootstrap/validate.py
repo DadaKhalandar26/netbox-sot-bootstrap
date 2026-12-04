@@ -9,7 +9,8 @@ Covered so far: tenants, site groups, regions, manufacturers, sites, locations, 
 rack types, racks, providers, circuit types, provider accounts, provider networks, circuits,
 VRFs, IPAM roles, VLAN groups, VLANs, prefixes, device roles, platforms, device types (YAML),
 devices, power panels, power feeds, PDUs, port channels, cables, cluster types, clusters,
-cluster hosts, virtual machines and VM addresses. More files are added one at a time.
+cluster hosts, virtual machines, VM addresses, WLAN groups and wireless LANs. More files are
+added one at a time.
 """
 
 from __future__ import annotations
@@ -68,6 +69,8 @@ from netbox_sot_bootstrap.models import (
     VlanRow,
     VmAddressRow,
     VrfRow,
+    WirelessLanGroupRow,
+    WirelessLanRow,
 )
 
 REGIONS = "01_regions.csv"
@@ -103,6 +106,8 @@ CLUSTERS = "23_clusters.csv"
 CLUSTER_HOSTS = "24_device_mapping.csv"
 VIRTUAL_MACHINES = "25_virtual_machines.csv"
 VM_ADDRESSES = "26_vm_ip_assignment.csv"
+WLAN_GROUPS = "27_wlan_groups.csv"
+WIRELESS_LANS = "28_wireless_lans.csv"
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -1403,6 +1408,54 @@ def check_vm_addresses(
             report.error(table.name, line, "address", text, message)
 
 
+# --- wireless --------------------------------------------------------------------------------
+
+
+def vlan_groups_by_name(table: Table) -> dict[str, list[str]]:
+    """Every VLAN name with the VLAN groups that use it, each group once, in file order."""
+    found: dict[str, dict[str, None]] = {}
+    for _, row in table.rows:
+        if row["name"]:
+            found.setdefault(row["name"], {})[row["group"]] = None
+    return {name: list(groups) for name, groups in found.items()}
+
+
+def check_wireless_lans(
+    table: Table,
+    report: Report,
+    groups: set[str] | None,
+    vlans: dict[str, list[str]] | None,
+    tenants: Lookup,
+) -> None:
+    """A wireless LAN's group, VLAN and tenant exist; SSIDs are unique; open means unencrypted.
+
+    SSIDs are unique because the loader finds a wireless LAN by its SSID. The VLAN is found by
+    name, so that name must belong to exactly one VLAN group.
+    """
+    ssids = FirstSeen()
+
+    for line, row in table.rows:
+        message = f"WLAN group is not defined in {WLAN_GROUPS}"
+        _check_ref(report, table, line, "group", row["group"], groups, message)
+        vlan = row["vlan"]
+        if vlan and vlans is not None:
+            owners = vlans.get(vlan, [])
+            if not owners:
+                report.error(table.name, line, "vlan", vlan, f"VLAN is not defined in {VLANS}")
+            elif len(owners) > 1:
+                message = (
+                    f"VLAN name is used in {len(owners)} VLAN groups "
+                    f"({', '.join(map(repr, owners))}); rename one so it can be found by name"
+                )
+                report.error(table.name, line, "vlan", vlan, message)
+        tenants.check(report, table.name, line, "tenant", row["tenant"])
+        if row["auth_type"] == "open" and row["auth_cipher"] not in {"", "auto"}:
+            message = "an open network has no encryption; use auto or leave it blank"
+            report.error(table.name, line, "auth_cipher", row["auth_cipher"], message)
+        if row["ssid"]:
+            _claim_unique(report, table, line, ssids, (row["ssid"],), "ssid", "SSID")
+
+
 def validate_dataset(data_dir: Path) -> Report:
     """Check ``data_dir`` and return every problem found. Never raises on bad data."""
     report = Report()
@@ -1466,8 +1519,10 @@ def validate_dataset(data_dir: Path) -> Report:
         vrf_names = check_vrfs(vrfs, report)
     if ipam_roles := load(data_dir / IPAM_ROLES, IpamRoleRow, report):
         ipam_role_names = check_tree(ipam_roles, report, "role")
+    vlan_names: dict[str, list[str]] | None = None
     if vlans := load(data_dir / VLANS, VlanRow, report):
         vlan_ids = check_vlans(vlans, report, vlan_groups, ipam_role_names)
+        vlan_names = vlan_groups_by_name(vlans)
     if supernets := load(data_dir / CONTAINER_PREFIXES, PrefixRow, report):
         containers = check_container_prefixes(supernets, report, vrf_names)
     site_prefixes: list[tuple[str, str, Network]] | None = None
@@ -1530,6 +1585,12 @@ def validate_dataset(data_dir: Path) -> Report:
         )
     if addresses := load(data_dir / VM_ADDRESSES, VmAddressRow, report):
         check_vm_addresses(addresses, report, vm_sites, vrf_names, site_prefixes, tenants)
+
+    wlan_group_names: set[str] | None = None
+    if wlan_groups := load(data_dir / WLAN_GROUPS, WirelessLanGroupRow, report):
+        wlan_group_names = check_tree(wlan_groups, report, "WLAN group")
+    if wireless_lans := load(data_dir / WIRELESS_LANS, WirelessLanRow, report):
+        check_wireless_lans(wireless_lans, report, wlan_group_names, vlan_names, tenants)
 
     site_groups.report_unchecked(report)
     tenants.report_unchecked(report)
