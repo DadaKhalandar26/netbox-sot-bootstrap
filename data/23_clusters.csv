@@ -1,7 +1,7 @@
-name,type,status,description
-US-CHI-DC1-ESX-CLUSTER,vSphere Cluster,active,Production VMware vSphere Cluster for US-CHI-DC1
-FR-PAR-DC1-ESX-CLUSTER,vSphere Cluster,active,Production VMware vSphere Cluster for FR-PAR-DC1
-AE-DXB-DC1-ESX-CLUSTER,vSphere Cluster,active,Production VMware vSphere Cluster for AE-DXB-DC1
-ZA-JNB-DC1-ESX-CLUSTER,vSphere Cluster,active,Production VMware vSphere Cluster for ZA-JNB-DC1
-HK-HKG-DC1-ESX-CLUSTER,vSphere Cluster,active,Production VMware vSphere Cluster for HK-HKG-DC1
-JP-TYO-DC1-ESX-CLUSTER,vSphere Cluster,active,Production VMware vSphere Cluster for JP-TYO-DC1
+name,type,site,status,description
+US-CHI-DC1-ESX-CLUSTER,vSphere Cluster,US-CHI-DC1,active,Production VMware vSphere Cluster for US-CHI-DC1
+FR-PAR-DC1-ESX-CLUSTER,vSphere Cluster,FR-PAR-DC1,active,Production VMware vSphere Cluster for FR-PAR-DC1
+AE-DXB-DC1-ESX-CLUSTER,vSphere Cluster,AE-DXB-DC1,active,Production VMware vSphere Cluster for AE-DXB-DC1
+ZA-JNB-DC1-ESX-CLUSTER,vSphere Cluster,ZA-JNB-DC1,active,Production VMware vSphere Cluster for ZA-JNB-DC1
+HK-HKG-DC1-ESX-CLUSTER,vSphere Cluster,HK-HKG-DC1,active,Production VMware vSphere Cluster for HK-HKG-DC1
+JP-TYO-DC1-ESX-CLUSTER,vSphere Cluster,JP-TYO-DC1,active,Production VMware vSphere Cluster for JP-TYO-DC1

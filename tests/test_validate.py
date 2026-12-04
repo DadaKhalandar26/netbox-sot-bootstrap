@@ -187,6 +187,27 @@ GOOD_CABLES = [
     "LEAF-02,dcim.interface,Ethernet1/1,ESX-01,dcim.interface,Gig-E 1,,connected,,,,",
 ]
 
+CLUSTER_TYPES_HEADER = "name,slug,description"
+CLUSTERS_HEADER = "name,type,site,status,description"
+CLUSTER_HOSTS_HEADER = "device_name,cluster_name"
+VMS_HEADER = "name,site,cluster,platform,vcpus,memory,disk,description,tenant"
+VM_ADDRESSES_HEADER = "vm_name,interface,address,vrf,status,tenant,description"
+GOOD_CLUSTER_TYPES = ["vSphere Cluster,vsphere-cluster,"]
+GOOD_CLUSTERS = [
+    "DC1-CLUSTER,vSphere Cluster,FR-PAR-DC1,active,",
+    "LAB-CLUSTER,vSphere Cluster,,planned,",  # no site: its hosts and VMs may be anywhere
+]
+GOOD_CLUSTER_HOSTS = ["ESX-01,DC1-CLUSTER"]
+GOOD_VMS = [
+    "VM-01,FR-PAR-DC1,DC1-CLUSTER,Linux,8,16384,500000,,",
+    "VM-02,FR-PAR-BO1,LAB-CLUSTER,,0.5,,,,",  # fractional vCPUs; platform and sizes optional
+]
+GOOD_VM_ADDRESSES = [
+    "VM-01,eth0,10.0.1.11/24,CORP,active,,",
+    "VM-01,eth1,10.0.2.11/24,CORP,active,,",  # a second interface on the same VM
+    "VM-02,eth0,10.0.3.11/24,CORP,dhcp,,",
+]
+
 # Files that point at sites, emptied by tests that shrink 05_sites.csv.
 SITE_DEPENDENT = {
     "07_locations.csv": LOCATIONS_HEADER,
@@ -201,6 +222,10 @@ SITE_DEPENDENT = {
     "20_pdus.csv": PDUS_HEADER,
     "21_portchannel.csv": PORT_CHANNELS_HEADER,
     "22_cables.csv": CABLES_HEADER,
+    "23_clusters.csv": CLUSTERS_HEADER,
+    "24_device_mapping.csv": CLUSTER_HOSTS_HEADER,
+    "25_virtual_machines.csv": VMS_HEADER,
+    "26_vm_ip_assignment.csv": VM_ADDRESSES_HEADER,
 }
 
 
@@ -245,6 +270,11 @@ def dataset(tmp_path: Path) -> Path:
     write(tmp_path, "20_pdus.csv", PDUS_HEADER, GOOD_PDUS)
     write(tmp_path, "21_portchannel.csv", PORT_CHANNELS_HEADER, GOOD_PORT_CHANNELS)
     write(tmp_path, "22_cables.csv", CABLES_HEADER, GOOD_CABLES)
+    write(tmp_path, "22a_cluster_types.csv", CLUSTER_TYPES_HEADER, GOOD_CLUSTER_TYPES)
+    write(tmp_path, "23_clusters.csv", CLUSTERS_HEADER, GOOD_CLUSTERS)
+    write(tmp_path, "24_device_mapping.csv", CLUSTER_HOSTS_HEADER, GOOD_CLUSTER_HOSTS)
+    write(tmp_path, "25_virtual_machines.csv", VMS_HEADER, GOOD_VMS)
+    write(tmp_path, "26_vm_ip_assignment.csv", VM_ADDRESSES_HEADER, GOOD_VM_ADDRESSES)
     return tmp_path
 
 
@@ -295,6 +325,11 @@ def test_good_dataset_is_clean(dataset: Path) -> None:
         "20_pdus.csv": 2,
         "21_portchannel.csv": 4,
         "22_cables.csv": 3,
+        "22a_cluster_types.csv": 1,
+        "23_clusters.csv": 2,
+        "24_device_mapping.csv": 1,
+        "25_virtual_machines.csv": 2,
+        "26_vm_ip_assignment.csv": 3,
     }
 
 
@@ -1683,6 +1718,184 @@ def test_cable_rules(dataset: Path, row: str, column: str, message: str) -> None
     assert message in error.message
 
 
+# --- clusters -------------------------------------------------------------------------------
+
+
+def write_clusters(dataset: Path, *extra: str) -> None:
+    write(dataset, "23_clusters.csv", CLUSTERS_HEADER, [*GOOD_CLUSTERS, *extra])
+
+
+@pytest.mark.parametrize(
+    ("row", "column", "message"),
+    [
+        ("NEW-CLUSTER,Hyper-V Cluster,,active,", "type", "cluster type is not defined in 22a_"),
+        ("NEW-CLUSTER,vSphere Cluster,XX-NOPE-DC1,active,", "site", "site is not defined"),
+        ("NEW-CLUSTER,vSphere Cluster,,retired,", "status", "'offline'"),
+        ("DC1-CLUSTER,vSphere Cluster,,active,", "name", "duplicate cluster name"),
+    ],
+)
+def test_cluster_rules(dataset: Path, row: str, column: str, message: str) -> None:
+    write_clusters(dataset, row)
+    error = only_error(dataset)
+    assert (error.file, error.line, error.column) == ("23_clusters.csv", 4, column)
+    assert message in error.message
+
+
+def test_missing_clusters_file_does_not_cascade(dataset: Path) -> None:
+    (dataset / "23_clusters.csv").unlink()
+    error = only_error(dataset)
+    assert (error.file, error.message) == ("23_clusters.csv", "file not found")
+
+
+# --- cluster hosts --------------------------------------------------------------------------
+
+
+def write_cluster_hosts(dataset: Path, *extra: str) -> None:
+    rows = [*GOOD_CLUSTER_HOSTS, *extra]
+    write(dataset, "24_device_mapping.csv", CLUSTER_HOSTS_HEADER, rows)
+
+
+@pytest.mark.parametrize(
+    ("row", "column", "message"),
+    [
+        ("ESX-99,DC1-CLUSTER", "device_name", "device is not defined in 16_"),
+        ("LEAF-01,NO-CLUSTER", "cluster_name", "cluster is not defined in 23_clusters.csv"),
+        (
+            "AP-01,DC1-CLUSTER",
+            "device_name",
+            "is at site 'FR-PAR-BO1', but cluster 'DC1-CLUSTER' is at site 'FR-PAR-DC1'",
+        ),
+        (
+            "ESX-01,LAB-CLUSTER",
+            "device_name",
+            "a device joins one cluster only; it is already mapped on line 2",
+        ),
+    ],
+)
+def test_cluster_host_rules(dataset: Path, row: str, column: str, message: str) -> None:
+    write_cluster_hosts(dataset, row)
+    error = only_error(dataset)
+    assert (error.file, error.line, error.column) == ("24_device_mapping.csv", 3, column)
+    assert message in error.message
+
+
+def test_cluster_without_site_takes_hosts_from_any_site(dataset: Path) -> None:
+    write_cluster_hosts(dataset, "AP-01,LAB-CLUSTER")
+    assert validate_dataset(dataset).issues == []
+
+
+# --- virtual machines -----------------------------------------------------------------------
+
+
+def write_vms(dataset: Path, *extra: str) -> None:
+    write(dataset, "25_virtual_machines.csv", VMS_HEADER, [*GOOD_VMS, *extra])
+
+
+def vm(
+    name: str = "VM-09",
+    site: str = "FR-PAR-DC1",
+    cluster: str = "DC1-CLUSTER",
+    platform: str = "Linux",
+    vcpus: str = "4",
+    memory: str = "8192",
+    disk: str = "100000",
+) -> str:
+    """One 25_virtual_machines.csv row; by default a valid VM in DC1-CLUSTER."""
+    return f"{name},{site},{cluster},{platform},{vcpus},{memory},{disk},,"
+
+
+@pytest.mark.parametrize(
+    ("row", "column", "message"),
+    [
+        (vm(vcpus="0"), "vcpus", "greater than or equal to 0.01"),
+        (vm(vcpus="eight"), "vcpus", "must be a number"),
+        (vm(memory="16 GB"), "memory", "must be a whole number"),
+        (vm(site=""), "site", "must not be empty"),
+        (vm(cluster=""), "cluster", "must not be empty"),
+        (vm(platform="windows-server-2025"), "platform", "platform is not defined in 04_"),
+        (vm(cluster="NO-CLUSTER"), "cluster", "cluster is not defined in 23_clusters.csv"),
+        (
+            vm(site="FR-PAR-BO1"),
+            "site",
+            "is at site 'FR-PAR-BO1', but cluster 'DC1-CLUSTER' is at site 'FR-PAR-DC1'",
+        ),
+        (vm(name="VM-01"), "name", "duplicate virtual machine name, first used on line 2"),
+    ],
+)
+def test_virtual_machine_rules(dataset: Path, row: str, column: str, message: str) -> None:
+    write_vms(dataset, row)
+    error = only_error(dataset)
+    assert (error.file, error.line, error.column) == ("25_virtual_machines.csv", 4, column)
+    assert message in error.message
+
+
+def test_vm_site_not_defined_is_one_error(dataset: Path) -> None:
+    write_vms(dataset, vm(site="XX-NOPE-DC1"))
+    error = only_error(dataset)  # the cluster's site is not compared as well
+    assert (error.column, error.value) == ("site", "XX-NOPE-DC1")
+
+
+# --- VM addresses ---------------------------------------------------------------------------
+
+
+def write_vm_addresses(dataset: Path, *extra: str) -> None:
+    rows = [*GOOD_VM_ADDRESSES, *extra]
+    write(dataset, "26_vm_ip_assignment.csv", VM_ADDRESSES_HEADER, rows)
+
+
+def vm_address(
+    vm_name: str = "VM-01",
+    interface: str = "eth2",
+    address: str = "10.0.1.12/24",
+    vrf: str = "CORP",
+    status: str = "active",
+) -> str:
+    """One 26_vm_ip_assignment.csv row; by default a valid address in VM-01's site prefix."""
+    return f"{vm_name},{interface},{address},{vrf},{status},,"
+
+
+@pytest.mark.parametrize(
+    ("row", "column", "message"),
+    [
+        (vm_address(address="10.0.1.12"), "address", "needs a prefix length"),
+        (vm_address(address="10.0.1.300/24"), "address", "is not an IP address"),
+        (vm_address(status="up"), "status", "'slaac'"),
+        (vm_address(vm_name="VM-99"), "vm_name", "virtual machine is not defined in 25_"),
+        (vm_address(vrf="NOPE"), "vrf", "VRF is not defined in 12a_vrfs.csv"),
+        (vm_address(address="10.0.1.0/24"), "address", "is the network address of 10.0.1.0/24"),
+        (
+            vm_address(address="10.0.1.255/24"),
+            "address",
+            "is the broadcast address of 10.0.1.0/24",
+        ),
+        (
+            vm_address(address="10.0.1.11/24"),
+            "address",
+            "duplicate IP address in this VRF, first used on line 2",
+        ),
+        (
+            vm_address(address="10.0.3.12/24"),
+            "address",
+            "not inside any prefix of site 'FR-PAR-DC1' in VRF 'CORP' in 15_prefixes_with_vlan",
+        ),
+        (vm_address(address="10.0.1.12/16"), "address", "sits in 10.0.1.0/24, so it needs /24"),
+    ],
+)
+def test_vm_address_rules(dataset: Path, row: str, column: str, message: str) -> None:
+    write_vm_addresses(dataset, row)
+    error = only_error(dataset)
+    assert (error.file, error.line, error.column) == ("26_vm_ip_assignment.csv", 5, column)
+    assert message in error.message
+
+
+def test_duplicate_address_check_is_per_vrf(dataset: Path) -> None:
+    # 10.0.1.11 is taken in CORP, not in GUEST: the only error is that GUEST has no such
+    # site prefix, never a duplicate.
+    write_vm_addresses(dataset, vm_address(address="10.0.1.11/24", vrf="GUEST"))
+    error = only_error(dataset)
+    assert error.message.startswith("not inside any prefix")
+
+
 # --- command line ---------------------------------------------------------------------------
 
 runner = CliRunner()
@@ -1743,4 +1956,9 @@ def test_real_dataset_is_clean(data_dir: Path) -> None:
         "20_pdus.csv",
         "21_portchannel.csv",
         "22_cables.csv",
+        "22a_cluster_types.csv",
+        "23_clusters.csv",
+        "24_device_mapping.csv",
+        "25_virtual_machines.csv",
+        "26_vm_ip_assignment.csv",
     }

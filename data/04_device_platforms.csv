@@ -5,3 +5,6 @@ Cisco FTD,cisco-ftd,Cisco,Firepower Threat Defense (NGFW)
 Cisco IOS-XE WLC,cisco-iosxe-wlc,Cisco,IOS-XE Wireless LAN Controller (Catalyst 9800)
 Cisco AP CAPWAP,cisco-ap-capwap,Cisco,Cisco AP managed via CAPWAP / Catalyst Centre
 Cisco IOS-XE SDWAN,cisco-sdwan,Cisco,Cisco vManage SD-WAN (ISR/ASR SDWAN mode)
+Windows Server 2025,windows-server-2025,,Microsoft Windows Server 2025 (VM guest OS)
+Ubuntu 24.04 LTS,ubuntu-24-04-lts,,Ubuntu Server 24.04 LTS (VM guest OS)
+CentOS Stream 9,centos-stream-9,,CentOS Stream 9 (VM guest OS)
