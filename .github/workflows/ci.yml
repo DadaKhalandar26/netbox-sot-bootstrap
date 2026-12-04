@@ -57,6 +57,70 @@ jobs:
       - run: pip install -e .
       - run: netbox-sot validate --data-dir data
 
+  integration:
+    # Loads the whole dataset into a throwaway NetBox, then checks the counts and that a
+    # second run changes nothing. See tests/test_integration.py.
+    name: integration (NetBox ${{ matrix.netbox }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - netbox: "4.6"
+            netbox-docker: "5.0.2"
+          - netbox: "4.7"
+            netbox-docker: "5.1.2"
+    env:
+      NETBOX_URL: http://localhost:8000
+      NETBOX_SOT_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out netbox-docker ${{ matrix.netbox-docker }}
+        uses: actions/checkout@v4
+        with:
+          repository: netbox-community/netbox-docker
+          ref: ${{ matrix.netbox-docker }}
+          path: netbox-docker
+          persist-credentials: false
+      - name: Generate throwaway credentials
+        run: |
+          key=$(openssl rand -hex 6)
+          token=$(openssl rand -hex 20)
+          pepper=$(openssl rand -hex 32)
+          password=$(openssl rand -hex 16)
+          for secret in "$token" "$pepper" "$password"; do echo "::add-mask::$secret"; done
+          {
+            echo "NB_API_KEY=$key"
+            echo "NB_API_TOKEN=$token"
+            echo "NB_PEPPER=$pepper"
+            echo "NB_PASSWORD=$password"
+            echo "NETBOX_TOKEN=nbt_$key.$token"
+          } >> "$GITHUB_ENV"
+      - name: Start NetBox
+        working-directory: netbox-docker
+        run: >-
+          docker compose -f docker-compose.yml -f ../ci/netbox-docker.override.yml
+          up --detach --wait --wait-timeout 600
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e ".[dev]"
+      - name: NetBox version
+        run: >-
+          curl -fsS -H "Authorization: Bearer $NETBOX_TOKEN" -H "Accept: application/json"
+          "$NETBOX_URL/api/status/" | python -c 'import json, sys; print(json.load(sys.stdin)["netbox-version"])'
+      - name: Load, count and re-run
+        run: pytest -m integration -v
+      - name: The CLI finds nothing left to change
+        run: netbox-sot plan --data-dir data --detailed-exitcode
+      - name: NetBox logs
+        if: failure()
+        working-directory: netbox-docker
+        run: docker compose logs --tail 200 netbox
+
   secrets:
     runs-on: ubuntu-24.04
     steps:

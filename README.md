@@ -4,9 +4,9 @@ Load a complete, synthetic global-enterprise NetBox Source of Truth from version
 CSV files. The data is validated before anything touches the API, and every re-run is idempotent.
 
 > **Status: work in progress.** The dataset is complete. The offline validator covers every
-> file (`00_` → `30_`), and so does the loader (`plan` / `apply`). Integration tests against a
-> real NetBox are next (see [Roadmap](#roadmap)). This is a lab project; nothing here runs in
-> production.
+> file (`00_` → `30_`), and so does the loader (`plan` / `apply`). CI loads the whole dataset
+> into a throwaway NetBox 4.6 and 4.7 on every pull request (see [Roadmap](#roadmap)). This is
+> a lab project; nothing here runs in production.
 
 ## The problem
 
@@ -203,10 +203,11 @@ newer is required.
 data/                      ordered dataset: the single input
 src/netbox_sot_bootstrap/  models.py (row schemas) · validate.py (checks) · cli.py
                            engine.py (plan/apply) · specs.py (file → endpoint) · netbox.py (API)
-tests/                     pytest, offline by default
+tests/                     pytest, offline by default; test_integration.py needs a live NetBox
+ci/                        netbox-docker override for the integration job
 docs/                      dataset background
 legacy/                    earlier scripts + superseded dataset, reference only
-.github/workflows/ci.yml   lint, type-check, tests, secret scan
+.github/workflows/ci.yml   lint, type-check, tests, integration, secret scan
 ```
 
 ## Development
@@ -231,6 +232,11 @@ py -3 -m venv .venv
 
 Credentials come only from the environment. Copy `.env.example` to `.env`, which git ignores.
 
+The integration tests (`tests/test_integration.py`) load the synthetic dataset into the NetBox
+in `NETBOX_URL`. They run only when `NETBOX_SOT_INTEGRATION=1` is set, and they refuse any
+NetBox that already has sites, so they never write into a NetBox that holds real data. CI
+gives them an empty NetBox with generated credentials (`ci/netbox-docker.override.yml`).
+
 ## CI
 
 | Job | What it enforces |
@@ -238,6 +244,7 @@ Credentials come only from the environment. Copy `.env.example` to `.env`, which
 | `lint` | `ruff check`, `ruff format --check`, `mypy --strict` on `src/` |
 | `test` | `pytest` on Python 3.11 and 3.12 |
 | `validate data` | `netbox-sot validate`: any data error fails the build |
+| `integration` | NetBox 4.6 and 4.7 from netbox-docker: full `apply`, one object per row, then `plan` and `apply` again find zero changes |
 | `secrets` | gitleaks scan of the working tree |
 
 Planned: an integration job that starts an ephemeral NetBox (netbox-docker), loads the
@@ -264,7 +271,7 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] Loader covers port channels and cables (`21_`, `22_`)
 - [x] Loader covers virtualization: clusters, hosts, VMs, VM interfaces and addresses (`22a_` → `26_`)
 - [x] Loader covers wireless, config contexts and contacts (`27_` → `30_`): every file loads
-- [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
+- [x] Integration CI against netbox-docker (NetBox 4.6 + 4.7): load, count, re-run = zero changes
 - [ ] CLI complete: `validate` · `plan` · `apply` over every file
 
 ## Legacy
