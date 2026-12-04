@@ -1,0 +1,7 @@
+name,slug,weight,description
+Infrastructure,infrastructure,1000,Network device management
+Servers,servers,1000,Hypervisors and server workloads
+User-Data,user-data,1000,Wired and wireless corporate users
+Voice,voice,1000,IP telephony
+IoT,iot,1000,IoT and building systems
+Guest-Data,guest-data,1000,Guest and contractor access

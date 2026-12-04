@@ -1,0 +1,3 @@
+name,rd,description
+CORP-VRF,65000:1,Corporate internal traffic
+GUEST-VRF,65000:100,Guest and internet-only traffic

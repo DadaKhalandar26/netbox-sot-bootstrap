@@ -6,13 +6,14 @@ reference points at an object the dataset defines. It collects every problem and
 all together, so one run shows everything that needs fixing.
 
 Covered so far: tenants, site groups, regions, manufacturers, sites, locations, rack roles,
-rack types, racks, providers, circuit types, provider accounts, provider networks and
-circuits. More files are added one at a time.
+rack types, racks, providers, circuit types, provider accounts, provider networks, circuits,
+VRFs, IPAM roles, VLAN groups, VLANs and prefixes. More files are added one at a time.
 """
 
 from __future__ import annotations
 
 import csv
+import ipaddress
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -26,8 +27,10 @@ from netbox_sot_bootstrap.models import (
     COLOR_PATTERN,
     CircuitRow,
     CircuitTypeRow,
+    IpamRoleRow,
     LocationRow,
     ManufacturerRow,
+    PrefixRow,
     ProviderAccountRow,
     ProviderNetworkRow,
     ProviderRow,
@@ -36,8 +39,12 @@ from netbox_sot_bootstrap.models import (
     RackTypeRow,
     RegionRow,
     SiteGroupRow,
+    SitePrefixRow,
     SiteRow,
     TenantRow,
+    VlanGroupRow,
+    VlanRow,
+    VrfRow,
 )
 
 REGIONS = "01_regions.csv"
@@ -52,6 +59,14 @@ CIRCUIT_TYPES = "09a_circuit_types.csv"
 PROVIDER_ACCOUNTS = "10_provider_accounts.csv"
 PROVIDER_NETWORKS = "11_provider_networks.csv"
 CIRCUITS = "12_circuits.csv"
+VLAN_GROUPS = "06_vlan_groups.csv"
+VRFS = "12a_vrfs.csv"
+IPAM_ROLES = "12b_ipam_roles.csv"
+VLANS = "13_vlans.csv"
+CONTAINER_PREFIXES = "14_prefix_scoped.csv"
+SITE_PREFIXES = "15_prefixes_with_vlan.csv"
+
+Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
 class Severity(StrEnum):
@@ -153,6 +168,8 @@ def _describe(error: ErrorDetails) -> str:
         return "may only contain lowercase letters, digits, '-' and '_'"
     if kind == "int_parsing":
         return "must be a whole number"
+    if kind == "value_error":  # raised by our own validators, already worded for people
+        return error["msg"].removeprefix("Value error, ")
     if kind == "literal_error":
         return f"must be one of {error.get('ctx', {}).get('expected', '')}"
     return error["msg"]
@@ -273,8 +290,8 @@ def check_tree(table: Table, report: Report, what: str) -> set[str]:
     """Names and slugs are unique, and an optional ``parent`` is defined above its children.
 
     Used for regions and site groups (which nest inside their own file) and for tenants,
-    manufacturers, rack roles, providers and circuit types (which have no parent column, so
-    only the uniqueness checks apply).
+    manufacturers, rack roles, providers, circuit types, IPAM roles and VLAN groups (which have
+    no parent column, so only the uniqueness checks apply).
     """
     every_name = {row["name"] for _, row in table.rows if row["name"]}
     names, slugs = FirstSeen(), FirstSeen()
@@ -507,6 +524,201 @@ def check_circuits(
             _claim_unique(report, table, line, cids, (provider, cid), "cid", what)
 
 
+# --- IPAM ------------------------------------------------------------------------------------
+
+
+def _as_int(text: str) -> int | None:
+    """A cell as a whole number, or ``None`` (the row schema reports bad numbers)."""
+    return int(text) if text.isdigit() else None
+
+
+def _inside(inner: Network, outer: Network) -> bool:
+    if isinstance(inner, ipaddress.IPv4Network) and isinstance(outer, ipaddress.IPv4Network):
+        return inner.subnet_of(outer)
+    if isinstance(inner, ipaddress.IPv6Network) and isinstance(outer, ipaddress.IPv6Network):
+        return inner.subnet_of(outer)
+    return False
+
+
+def check_vrfs(table: Table, report: Report) -> set[str]:
+    """VRF names and route distinguishers are unique."""
+    names, rds = FirstSeen(), FirstSeen()
+
+    for line, row in table.rows:
+        if row["name"]:
+            _claim_unique(report, table, line, names, (row["name"],), "name", "VRF name")
+        if row["rd"]:
+            _claim_unique(report, table, line, rds, (row["rd"],), "rd", "route distinguisher")
+
+    return {row["name"] for _, row in table.rows if row["name"]}
+
+
+def check_vlan_groups(
+    table: Table, report: Report, sites: set[str] | None
+) -> dict[str, str | None]:
+    """Names and slugs are unique, a group's site exists, and a site has at most one group.
+
+    Prefixes give a site and a VID; the VLAN is that VID in the site's group, so a second
+    group at the same site would make that ambiguous. Returns ``{group name: site}``.
+    """
+    check_tree(table, report, "VLAN group")
+    per_site = FirstSeen()
+
+    for line, row in table.rows:
+        site = row["site"]
+        _check_ref(report, table, line, "site", site, sites, f"site is not defined in {SITES}")
+        if site and row["name"]:
+            what = "VLAN group for this site"
+            _claim_unique(report, table, line, per_site, (site,), "site", what)
+
+    return {row["name"]: row["site"] or None for _, row in table.rows if row["name"]}
+
+
+def check_vlans(
+    table: Table,
+    report: Report,
+    groups: dict[str, str | None] | None,
+    roles: set[str] | None,
+) -> dict[str, set[int]]:
+    """A VLAN's group and role exist; VIDs and names are unique within a group.
+
+    Returns ``{group name: VIDs}``.
+    """
+    group_names = set(groups) if groups is not None else None
+    vids, names = FirstSeen(), FirstSeen()
+    found: dict[str, set[int]] = {}
+
+    for line, row in table.rows:
+        group, name, vid = row["group"], row["name"], _as_int(row["vid"])
+        message = f"VLAN group is not defined in {VLAN_GROUPS}"
+        _check_ref(report, table, line, "group", group, group_names, message)
+        message = f"role is not defined in {IPAM_ROLES}"
+        _check_ref(report, table, line, "role", row["role"], roles, message)
+        if group and vid is not None:
+            what = "VID in this VLAN group"
+            _claim_unique(report, table, line, vids, (group, str(vid)), "vid", what)
+            found.setdefault(group, set()).add(vid)
+        if group and name:
+            what = "VLAN name in this VLAN group"
+            _claim_unique(report, table, line, names, (group, name), "name", what)
+
+    return found
+
+
+def _check_prefixes(
+    table: Table, report: Report, vrfs: set[str] | None
+) -> list[tuple[int, dict[str, str], Network]]:
+    """Checks every prefix file shares: the VRF exists and no prefix appears twice in a VRF.
+
+    Returns the rows whose prefix is a valid network (the row schema reports the rest).
+    """
+    seen = FirstSeen()
+    parsed: list[tuple[int, dict[str, str], Network]] = []
+
+    for line, row in table.rows:
+        vrf = row["vrf"]
+        _check_ref(report, table, line, "vrf", vrf, vrfs, f"VRF is not defined in {VRFS}")
+        try:
+            network = ipaddress.ip_network(row["prefix"])
+        except ValueError:
+            continue
+        if "/" not in row["prefix"]:
+            continue
+        key = (vrf, str(network))
+        _claim_unique(report, table, line, seen, key, "prefix", "prefix in this VRF")
+        parsed.append((line, row, network))
+
+    return parsed
+
+
+def check_container_prefixes(
+    table: Table, report: Report, vrfs: set[str] | None
+) -> dict[str, list[Network]]:
+    """Returns the ``container`` prefixes per VRF (``""`` is the global table)."""
+    containers: dict[str, list[Network]] = {}
+    for _, row, network in _check_prefixes(table, report, vrfs):
+        if row["status"] == "container":
+            containers.setdefault(row["vrf"], []).append(network)
+    return containers
+
+
+def _report_overlaps(
+    table: Table, report: Report, parsed: list[tuple[int, dict[str, str], Network]]
+) -> None:
+    """Two prefixes in one VRF must not overlap. Exact duplicates are reported elsewhere."""
+    by_vrf: dict[str, list[tuple[Network, int]]] = {}
+    for line, row, network in parsed:
+        by_vrf.setdefault(row["vrf"], []).append((network, line))
+
+    for networks in by_vrf.values():
+        # Sorted by start address, a prefix overlaps an earlier one exactly when it starts
+        # before the furthest end seen so far.
+        networks.sort(key=lambda n: (n[0].version, int(n[0].network_address), n[0].prefixlen))
+        widest: tuple[Network, int] | None = None
+        for network, line in networks:
+            if widest is not None and widest[0].version == network.version:
+                start, end = int(network.network_address), int(widest[0].broadcast_address)
+                if start <= end and network != widest[0]:
+                    message = f"overlaps {widest[0]} on line {widest[1]}"
+                    report.error(table.name, line, "prefix", str(network), message)
+            if (
+                widest is None
+                or widest[0].version != network.version
+                or int(network.broadcast_address) > int(widest[0].broadcast_address)
+            ):
+                widest = (network, line)
+
+
+def check_site_prefixes(
+    table: Table,
+    report: Report,
+    vrfs: set[str] | None,
+    sites: set[str] | None,
+    groups: dict[str, str | None] | None,
+    vlans: dict[str, set[int]] | None,
+    containers: dict[str, list[Network]] | None,
+) -> None:
+    """A site prefix's site exists, its VLAN is in that site's VLAN group, it sits inside a
+    container prefix of the same VRF, and it overlaps no other site prefix in that VRF.
+    """
+    site_group: dict[str, str] = {}
+    for group, group_site in (groups or {}).items():
+        if group_site:
+            site_group.setdefault(group_site, group)
+    parsed = _check_prefixes(table, report, vrfs)
+
+    for line, row, network in parsed:
+        vrf, site, vid = row["vrf"], row["site"], _as_int(row["vlan"])
+        _check_ref(report, table, line, "site", site, sites, f"site is not defined in {SITES}")
+        site_known = sites is None or site in sites
+
+        # If the site itself is unknown, the site error above already explains the row.
+        if vid is not None and site and site_known and groups is not None and vlans is not None:
+            vlan_group = site_group.get(site)
+            if vlan_group is None:
+                message = f"site {site!r} has no VLAN group in {VLAN_GROUPS}"
+            elif vid not in vlans.get(vlan_group, set()):
+                message = (
+                    f"VLAN {vid} is not defined in {vlan_group!r}, the VLAN group of site {site!r}"
+                )
+            else:
+                message = ""
+            if message:
+                report.error(table.name, line, "vlan", row["vlan"], message)
+
+        # An unknown VRF has no containers; the VRF error already explains the row.
+        if containers is not None and (vrfs is None or not vrf or vrf in vrfs):
+            where = f"VRF {vrf!r}" if vrf else "the global table"
+            if network in containers.get(vrf, []):
+                message = f"already defined as a container in {CONTAINER_PREFIXES}"
+                report.error(table.name, line, "prefix", row["prefix"], message)
+            elif not any(_inside(network, outer) for outer in containers.get(vrf, [])):
+                message = f"not inside any container prefix of {where} in {CONTAINER_PREFIXES}"
+                report.error(table.name, line, "prefix", row["prefix"], message)
+
+    _report_overlaps(table, report, parsed)
+
+
 def validate_dataset(data_dir: Path) -> Report:
     """Check ``data_dir`` and return every problem found. Never raises on bad data."""
     report = Report()
@@ -524,6 +736,11 @@ def validate_dataset(data_dir: Path) -> Report:
     provider_names: set[str] | None = None
     circuit_type_names: set[str] | None = None
     account_keys: set[tuple[str, str]] | None = None
+    vlan_groups: dict[str, str | None] | None = None
+    vrf_names: set[str] | None = None
+    ipam_role_names: set[str] | None = None
+    vlan_ids: dict[str, set[int]] | None = None
+    containers: dict[str, list[Network]] | None = None
 
     if regions := load(data_dir / REGIONS, RegionRow, report):
         region_names = check_tree(regions, report, "region")
@@ -531,6 +748,8 @@ def validate_dataset(data_dir: Path) -> Report:
         manufacturer_names = check_tree(manufacturers, report, "manufacturer")
     if sites := load(data_dir / SITES, SiteRow, report):
         site_names = check_sites(sites, report, region_names, site_groups, tenants)
+    if groups := load(data_dir / VLAN_GROUPS, VlanGroupRow, report):
+        vlan_groups = check_vlan_groups(groups, report, site_names)
     if locations := load(data_dir / LOCATIONS, LocationRow, report):
         location_keys = check_locations(locations, report, site_names, tenants)
     if rack_roles := load(data_dir / RACK_ROLES, RackRoleRow, report):
@@ -551,6 +770,18 @@ def validate_dataset(data_dir: Path) -> Report:
         check_provider_networks(networks, report, provider_names)
     if circuits := load(data_dir / CIRCUITS, CircuitRow, report):
         check_circuits(circuits, report, provider_names, circuit_type_names, account_keys)
+    if vrfs := load(data_dir / VRFS, VrfRow, report):
+        vrf_names = check_vrfs(vrfs, report)
+    if ipam_roles := load(data_dir / IPAM_ROLES, IpamRoleRow, report):
+        ipam_role_names = check_tree(ipam_roles, report, "role")
+    if vlans := load(data_dir / VLANS, VlanRow, report):
+        vlan_ids = check_vlans(vlans, report, vlan_groups, ipam_role_names)
+    if supernets := load(data_dir / CONTAINER_PREFIXES, PrefixRow, report):
+        containers = check_container_prefixes(supernets, report, vrf_names)
+    if prefixes := load(data_dir / SITE_PREFIXES, SitePrefixRow, report):
+        check_site_prefixes(
+            prefixes, report, vrf_names, site_names, vlan_groups, vlan_ids, containers
+        )
 
     site_groups.report_unchecked(report)
     tenants.report_unchecked(report)
