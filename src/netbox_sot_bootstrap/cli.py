@@ -133,7 +133,7 @@ def _print_plan(console: Console, plan: Plan, data_dir: Path, verbose: bool) -> 
     for pattern in plan.missing:
         console.print(f"[yellow]skipped:[/] no {pattern} file in {data_dir}")
 
-    loaded = {file.file for file in plan.files}
+    loaded = {path.name for file in plan.files for path in data_dir.glob(file.file)}
     later = sorted(
         p.name for p in data_dir.iterdir() if p.suffix in {".csv", ".json"} and p.name not in loaded
     )

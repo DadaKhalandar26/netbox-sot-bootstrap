@@ -22,8 +22,9 @@ from netbox_sot_bootstrap.engine import (
     find_file,
     make_plan,
     read_rows,
+    source_name,
 )
-from netbox_sot_bootstrap.models import SitePrefixRow
+from netbox_sot_bootstrap.models import SitePrefixRow, WirelessLanRow
 from netbox_sot_bootstrap.netbox import NetBoxError, Settings, parse_version
 from netbox_sot_bootstrap.specs import SPECS
 
@@ -35,7 +36,8 @@ def rows_in(data_dir: Path) -> dict[str, int]:
         path = find_file(data_dir, spec.file)
         assert path is not None
         rows = spec.read(path) if spec.read else read_rows(path, spec.model)
-        counts[f"{path.name} ({spec.title})" if spec.title else path.name] = len(rows)
+        name = source_name(data_dir, spec.file)
+        counts[f"{name} ({spec.title})" if spec.title else name] = len(rows)
     return counts
 
 
@@ -615,6 +617,95 @@ def test_a_host_that_no_file_creates_is_an_error(data_copy: Path) -> None:
         make_plan(FakeNetBox(), data_copy, SPECS)
 
 
+# --- wireless, config contexts and contacts ------------------------------------------------------
+
+CHICAGO = "US-CHI-DC1"
+
+
+def test_a_wireless_lan_finds_its_vlan_by_name(loaded: FakeNetBox) -> None:
+    wlan = loaded.find("wireless.wireless-lans", ssid="US-LAX-BO1-CORP-WIFI")
+    vlan = loaded.find("ipam.vlans", name="USR-WIFI-US-LAX-BO1")
+    group = loaded.find("wireless.wireless-lan-groups", name="AMER-Corporate-WLAN")
+    assert (wlan["vlan"], wlan["group"]) == (vlan["id"], group["id"])
+    assert (wlan["auth_type"], wlan["auth_cipher"], wlan["status"]) == (
+        "wpa-enterprise",
+        "aes",
+        "active",
+    )
+    assert len(loaded.tables["wireless.wireless-lans"]) == 159
+
+
+def test_a_wireless_lan_with_an_unknown_vlan_is_a_load_error(tmp_path: Path) -> None:
+    (tmp_path / "13_vlans.csv").write_text("name,vid,group,role,status,description\n", "utf-8")
+    spec = next(s for s in SPECS if s.kind == "wireless-lan").bound(tmp_path)
+    row = WirelessLanRow(ssid="LAB", status="active", vlan="NOWHERE")
+
+    with pytest.raises(LoadError, match=r"VLAN 'NOWHERE' is not in 13_vlans\.csv"):
+        spec.desired(row)
+
+
+def test_config_contexts_apply_to_their_regions(loaded: FakeNetBox) -> None:
+    amer = loaded.find("extras.config-contexts", name="AMER")
+    regions = [
+        loaded.find("dcim.regions", name=n)["id"] for n in ("North America", "South America")
+    ]
+    assert (amer["weight"], amer["is_active"], amer["regions"]) == (1000, True, regions)
+    assert amer["data"]["ntp"] == ["0.us.pool.ntp.org", "1.us.pool.ntp.org"]
+    assert len(loaded.tables["extras.config-contexts"]) == 4
+
+
+def test_config_context_data_is_managed_whole(loaded: FakeNetBox, data_dir: Path) -> None:
+    amer = loaded.find("extras.config-contexts", name="AMER")
+    original = copy.deepcopy(amer["data"])
+    amer["data"]["dns"] = ["9.9.9.9"]
+    amer["data"]["added_by_hand"] = True
+
+    plan = make_plan(loaded, data_dir, SPECS)
+    change = next(c for f in plan.files for c in f.changes if c.action is Action.UPDATE)
+    assert [f.name for f in change.fields] == ["data"]
+    assert '"added_by_hand":true' in change.fields[0].old
+
+    apply_changes(loaded, data_dir, SPECS)
+    assert amer["data"] == original
+
+
+def test_regions_in_another_order_are_unchanged(loaded: FakeNetBox, data_dir: Path) -> None:
+    amer = loaded.find("extras.config-contexts", name="AMER")
+    amer["regions"].reverse()
+    assert not make_plan(loaded, data_dir, SPECS).has_changes
+
+
+def test_contacts_are_assigned_to_their_sites(loaded: FakeNetBox) -> None:
+    site = loaded.find("dcim.sites", name=CHICAGO)
+    contact = loaded.find("tenancy.contacts", name="Ariadne Moore")
+    role = loaded.find("tenancy.contact-roles", name="Technical Lead")
+    assignment = loaded.find(
+        "tenancy.contact-assignments", object_id=site["id"], contact=contact["id"]
+    )
+    assert (assignment["object_type"], assignment["role"], assignment["priority"]) == (
+        "dcim.site",
+        role["id"],
+        "primary",
+    )
+    assert contact["email"] == "ariadne.moore@corp.example"
+    assert len(loaded.tables["tenancy.contact-assignments"]) == 124
+
+
+def test_a_contact_on_another_kind_of_object_is_left_alone(
+    loaded: FakeNetBox, data_dir: Path
+) -> None:
+    # The same contact and role as a site row, on a device: another assignment.
+    extra = loaded.add(
+        "tenancy.contact-assignments",
+        object_type="dcim.device",
+        object_id=loaded.find("dcim.devices", name="US-CHI-DC1-SPINE-01")["id"],
+        contact=loaded.find("tenancy.contacts", name="Ariadne Moore")["id"],
+        role=loaded.find("tenancy.contact-roles", name="Technical Lead")["id"],
+    )
+    assert not make_plan(loaded, data_dir, SPECS).has_changes
+    assert loaded.tables["tenancy.contact-assignments"][extra["id"]] == extra
+
+
 # --- errors --------------------------------------------------------------------------------------
 
 
@@ -712,7 +803,7 @@ def test_cli_plan(fake_connect: FakeNetBox, data_dir: Path) -> None:
     creates = sum(creates_on_empty_netbox(data_dir).values())
     updates = sum(updates_on_empty_netbox(data_dir).values())
     assert f"Plan: {creates} to create, {updates} to update" in result.output
-    assert "not loaded yet" in result.output
+    assert "not loaded yet" not in result.output  # the loader covers every data file
     assert fake_connect.writes == 0
 
     result = runner.invoke(cli.app, ["plan", "-d", str(data_dir), "--detailed-exitcode"])

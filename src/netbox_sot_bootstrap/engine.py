@@ -13,6 +13,7 @@ as ``(new)`` instead of an ID.
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
@@ -45,7 +46,9 @@ class Ref:
         return " / ".join(self.key)
 
 
-Value = str | int | float | None | Ref
+# A list holds Refs for a many-to-many field (a config context's regions); a dict is JSON
+# stored whole (a config context's data).
+Value = str | int | float | None | Ref | list[Any] | dict[str, Any]
 R = TypeVar("R", bound=BaseModel)
 # How a record's natural key can name another object it points at: ``(kind, NetBox ID) -> key``.
 # A power feed is unique per panel, and NetBox returns its panel by ID and name only, so the
@@ -203,7 +206,7 @@ class Change:
 
 @dataclass
 class FilePlan:
-    file: str  # the real file name, such as 00_tenants.csv
+    file: str  # the real file name, such as 00_tenants.csv, or a pattern for several files
     spec: Spec[Any]
     changes: list[Change]
 
@@ -243,10 +246,16 @@ def _current(value: Any) -> Any:
     return "" if value is None else value
 
 
+def _json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
 def _shown(value: Any) -> str:
     """An API value as a person reads it: names, not IDs."""
     if isinstance(value, Ref):
         return str(value)
+    if isinstance(value, list):
+        return ", ".join(_shown(item) for item in value)
     if isinstance(value, dict):
         for key in ("display", "name", "value", "id"):
             if value.get(key) not in (None, ""):
@@ -269,9 +278,40 @@ def _refs(value: Any) -> Iterator[Ref]:
 def _wanted(value: Any, registry: Registry) -> str:
     if isinstance(value, Ref):
         return f"{value} (new)" if registry.resolve(value) is None else str(value)
-    if isinstance(value, list | dict):  # such as a cable's ends: show what they point at
-        return ", ".join(_wanted(ref, registry) for ref in _refs(value))
+    if isinstance(value, list | dict):
+        refs = list(_refs(value))
+        if refs:  # such as a cable's ends: show what they point at
+            return ", ".join(_wanted(ref, registry) for ref in refs)
+        if isinstance(value, dict):
+            return _json(value)
+        return ", ".join(str(item) for item in value)
     return "" if value is None else str(value)
+
+
+def _same(have: Any, want: Any, registry: Registry) -> bool:
+    if isinstance(have, Ref):  # an implied record names its owner, which has no ID yet
+        return bool(have == want)
+    if isinstance(want, Ref):
+        target = registry.resolve(want)
+        return target is not None and _current(have) == target
+    if isinstance(want, dict):  # JSON, compared whole
+        return bool((have or {}) == want)
+    if isinstance(want, list) and any(isinstance(item, Ref) for item in want):
+        # A many-to-many field: the same objects in any order.
+        targets = [registry.resolve(ref) for ref in want]
+        if any(target is None for target in targets):
+            return False
+        return sorted(_current(item) for item in have or []) == sorted(t for t in targets if t)
+    return bool(_current(have) == ("" if want is None else want))
+
+
+def _set_fields(values: dict[str, Any], registry: Registry) -> tuple[FieldChange, ...]:
+    """The fields a create (or a first update) sets; blanks are left out."""
+    return tuple(
+        FieldChange(name, "", _wanted(value, registry))
+        for name, value in values.items()
+        if value not in (None, "", [])
+    )
 
 
 def _plan_row(spec: Spec[R], line: int, row: R, registry: Registry) -> Change:
@@ -284,12 +324,7 @@ def _plan_row(spec: Spec[R], line: int, row: R, registry: Registry) -> Change:
         if not registry.is_pending(spec.kind, key):
             raise LoadError(f"{spec.kind} {' / '.join(key)!r} is not in NetBox and not in data/")
         # An earlier file creates it without these fields; apply then sets them.
-        set_fields = tuple(
-            FieldChange(name, "", _wanted(value, registry))
-            for name, value in desired.items()
-            if value not in (None, "")
-        )
-        return Change(Action.UPDATE, line, key, row, set_fields)
+        return Change(Action.UPDATE, line, key, row, _set_fields(desired, registry))
 
     if record is None:
         registry.will_create(spec.kind, key)
@@ -297,25 +332,14 @@ def _plan_row(spec: Spec[R], line: int, row: R, registry: Registry) -> Change:
             for kind, implied_key, implied in spec.implied_by(row):
                 registry.will_exist(kind, implied_key, implied)
         everything = {**desired, **(spec.create_only(row) if spec.create_only else {})}
-        set_fields = tuple(
-            FieldChange(name, "", _wanted(value, registry))
-            for name, value in everything.items()
-            if value not in (None, "")
-        )
-        return Change(Action.CREATE, line, key, row, set_fields)
+        return Change(Action.CREATE, line, key, row, _set_fields(everything, registry))
 
     changed: list[FieldChange] = []
     for name, want in desired.items():
         have = record.get(name)
-        if isinstance(have, Ref):  # an implied record names its owner, which has no ID yet
-            same = have == want
-        elif isinstance(want, Ref):
-            target = registry.resolve(want)
-            same = target is not None and _current(have) == target
-        else:
-            same = _current(have) == ("" if want is None else want)
-        if not same:
-            changed.append(FieldChange(name, _shown(have), _wanted(want, registry)))
+        if not _same(have, want, registry):
+            old = _json(have) if isinstance(want, dict) and have else _shown(have)
+            changed.append(FieldChange(name, old, _wanted(want, registry)))
     action = Action.UPDATE if changed else Action.UNCHANGED
     return Change(action, line, key, row, tuple(changed))
 
@@ -425,6 +449,13 @@ def find_file(data_dir: Path, pattern: str) -> Path | None:
     return matches[0] if matches else None
 
 
+def source_name(data_dir: Path, pattern: str) -> str:
+    """How a run names a spec's source: its file, or the pattern when several files match
+    (one JSON file per config context)."""
+    matches = sorted(data_dir.glob(pattern))
+    return matches[0].name if len(matches) == 1 else pattern
+
+
 def read_rows(path: Path, model: type[R]) -> list[tuple[int, R]]:
     """Rows as models. Call after the validator passed, so every row is known to be valid."""
     report = Report()
@@ -450,13 +481,14 @@ def _run(
             continue
         spec = unbound.bound(data_dir)
         rows = spec.read(path) if spec.read else read_rows(path, spec.model)
-        file_plan = plan_file(spec, path.name, rows, registry)
+        name = source_name(data_dir, spec.file)
+        file_plan = plan_file(spec, name, rows, registry)
         if apply:
             try:
                 apply_file(api, file_plan, registry)
             except (LoadError, NetBoxError) as exc:
                 # Files before this one are loaded; a re-run finds them unchanged.
-                raise LoadError(f"{path.name}: {exc}") from None
+                raise LoadError(f"{name}: {exc}") from None
         result.files.append(file_plan)
         if on_file is not None:
             on_file(file_plan)
