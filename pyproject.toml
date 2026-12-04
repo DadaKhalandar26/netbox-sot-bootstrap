@@ -17,6 +17,9 @@ dependencies = [
     "typer>=0.12",
 ]
 
+[project.scripts]
+netbox-sot = "netbox_sot_bootstrap.cli:app"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.2",
@@ -41,6 +44,7 @@ select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF"]
 strict = true
 mypy_path = "src"
 packages = ["netbox_sot_bootstrap"]
+plugins = ["pydantic.mypy"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -3,8 +3,9 @@
 Load a complete, synthetic global-enterprise NetBox Source of Truth from version-controlled
 CSV files. The data is validated before anything touches the API, and every re-run is idempotent.
 
-> **Status: work in progress.** The dataset is complete. The validator and loader are being
-> built (see [Roadmap](#roadmap)). This is a lab project; nothing here runs in production.
+> **Status: work in progress.** The dataset is complete. The offline validator covers regions,
+> sites and locations; the loader is next (see [Roadmap](#roadmap)). This is a lab project;
+> nothing here runs in production.
 
 ## The problem
 
@@ -53,25 +54,69 @@ validator's first job.
 
 Background on the naming and addressing plan is in [`docs/dataset.md`](docs/dataset.md).
 
+## Validate the data
+
+```bash
+netbox-sot validate                 # checks ./data, never contacts NetBox
+netbox-sot validate -d path/to/data
+```
+
+Every problem is reported at once, pointing at the exact file, line and column. Exit code `1`
+means errors, `0` means clean (warnings allowed), `2` means the folder does not exist.
+
+What it checks today (`01_regions`, `05_sites`, `07_locations`):
+
+| Check | Example error |
+|---|---|
+| Required columns present, rows the same width as the header | `row has 3 values but the header has 4` |
+| Required cells filled; slugs `^[-a-z0-9_]+$`; NetBox field lengths | `slug may only contain lowercase letters…` |
+| `status` is a NetBox choice (`planned`, `staging`, `active`, …) | `must be one of 'planned', 'staging', …` |
+| Names and slugs unique (locations: unique **per site**) | `duplicate region slug, first used on line 4` |
+| A region's parent is defined **above** it in the same file | `parent region is not defined in 01_regions.csv` |
+| A site's region exists; a location's site exists | `site is not defined in 05_sites.csv` |
+| A location's parent is at the **same site** | `parent location exists, but not at site …` |
+| Tenants and site groups resolve once their files exist | warning until then: `not checked: no tenant file…` |
+
+Design choices:
+
+- **Offline:** it reads files only, so it runs in CI on every pull request with no NetBox.
+- **Reports everything at once** instead of stopping at the first problem.
+- **No cascades:** if a file is missing, references to it are skipped and reported once.
+- **References use names, not IDs**, because IDs only exist after a load.
+
+On today's data it reports **49 errors**: 13 parent regions (for example *United States*,
+*Europe*, *Asia Pacific*) are used but never defined. That fix is a separate data change, so
+the validator and the data are reviewed independently.
+
 ## Repository layout
 
 ```
 data/                      ordered dataset: the single input
-src/netbox_sot_bootstrap/  the package (validator, loader, CLI as they land)
+src/netbox_sot_bootstrap/  models.py (row schemas) · validate.py (checks) · cli.py
 tests/                     pytest, offline by default
 docs/                      dataset background
 legacy/                    earlier scripts + superseded dataset, reference only
 .github/workflows/ci.yml   lint, type-check, tests, secret scan
 ```
 
-## Development (WSL / Linux)
+## Development
+
+Linux / WSL:
 
 ```bash
-sudo apt install -y python3-venv          # once, on Ubuntu
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 pre-commit install                         # ruff, gitleaks, hygiene hooks on every commit
 pytest
+```
+
+Windows (PowerShell):
+
+```powershell
+py -3 -m venv .venv
+.venv\Scripts\python -m pip install -e ".[dev]"
+.venv\Scripts\pre-commit install
+.venv\Scripts\pytest
 ```
 
 Credentials come only from the environment. Copy `.env.example` to `.env`, which git ignores.
@@ -91,8 +136,9 @@ dataset, asserts object counts, and proves a second run changes nothing.
 
 - [x] Dataset restructured into ordered `data/` files
 - [x] Tooling: packaging, lint, type-check, tests, pre-commit, CI, secret scanning
-- [ ] Offline validator: row schemas + reference resolution; CI fails on bad data
-- [ ] Make `data/` self-contained (define every referenced object)
+- [x] Offline validator for regions, sites, locations: row schemas + reference resolution
+- [ ] Make `data/` self-contained (define every referenced object), then CI fails on bad data
+- [ ] Extend the validator to the remaining files
 - [ ] Idempotent loader: ensure/upsert, dry-run (`plan`) mode, per-file change summary
 - [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
 - [ ] CLI: `validate` · `plan` · `apply`
