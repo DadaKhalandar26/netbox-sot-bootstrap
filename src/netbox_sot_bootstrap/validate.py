@@ -9,14 +9,15 @@ Covered so far: tenants, site groups, regions, manufacturers, sites, locations, 
 rack types, racks, providers, circuit types, provider accounts, provider networks, circuits,
 VRFs, IPAM roles, VLAN groups, VLANs, prefixes, device roles, platforms, device types (YAML),
 devices, power panels, power feeds, PDUs, port channels, cables, cluster types, clusters,
-cluster hosts, virtual machines, VM addresses, WLAN groups and wireless LANs. More files are
-added one at a time.
+cluster hosts, virtual machines, VM addresses, WLAN groups, wireless LANs, config contexts
+(JSON), contact roles, contacts and contact assignments: every file in ``data/``.
 """
 
 from __future__ import annotations
 
 import csv
 import ipaddress
+import json
 import math
 import re
 from collections import Counter
@@ -40,6 +41,10 @@ from netbox_sot_bootstrap.models import (
     ClusterHostRow,
     ClusterRow,
     ClusterTypeRow,
+    ConfigContextFile,
+    ContactAssignmentRow,
+    ContactRoleRow,
+    ContactRow,
     DeviceRoleRow,
     DeviceRow,
     DeviceTypeFile,
@@ -108,6 +113,10 @@ VIRTUAL_MACHINES = "25_virtual_machines.csv"
 VM_ADDRESSES = "26_vm_ip_assignment.csv"
 WLAN_GROUPS = "27_wlan_groups.csv"
 WIRELESS_LANS = "28_wireless_lans.csv"
+CONFIG_CONTEXTS = "29_config_context_*.json"  # one file per context
+CONTACT_ROLES = "29a_contact_roles.csv"
+CONTACTS = "29b_contacts.csv"
+CONTACT_ASSIGNMENTS = "30_contact_assignments.csv"
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -216,6 +225,8 @@ def _describe(error: ErrorDetails) -> str:
         return "must be a whole number"
     if kind == "decimal_parsing":
         return "must be a number"
+    if kind == "extra_forbidden":
+        return "is not a known key; settings belong under data"
     if kind == "value_error":  # raised by our own validators, already worded for people
         return error["msg"].removeprefix("Value error, ")
     if kind == "literal_error":
@@ -1456,6 +1467,144 @@ def check_wireless_lans(
             _claim_unique(report, table, line, ssids, (row["ssid"],), "ssid", "SSID")
 
 
+# --- config contexts -------------------------------------------------------------------------
+
+# Key names that suggest a credential, which does not belong in a git-tracked source of truth.
+SECRET_KEY = re.compile(r"community|passw(or)?d|secret|token|api_?key|private_?key", re.I)
+IP_LIST_KEYS = ("dns", "syslog")  # settings whose values must be IP addresses
+
+
+def _secret_keys(value: object, path: str) -> Iterable[str]:
+    """The path of every key under ``value`` whose name suggests a credential."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            here = f"{path}.{key}"
+            if SECRET_KEY.search(str(key)):
+                yield here
+            yield from _secret_keys(item, here)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _secret_keys(item, f"{path}.{index}")
+
+
+def _is_ip_address(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def load_config_contexts(data_dir: Path, report: Report, regions: set[str] | None) -> None:
+    """Check every ``29_config_context_*.json`` file.
+
+    Each is a JSON object in NetBox's config-context shape; names are unique; every region it
+    applies to exists; no key under ``data`` looks like a credential; ``dns`` and ``syslog``
+    are lists of IP addresses.
+    """
+    paths = sorted(data_dir.glob(CONFIG_CONTEXTS))
+    first_name: dict[str, str] = {}
+
+    for path in paths:
+        name = path.name
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError as exc:
+            report.error(name, exc.lineno, "", "", f"not valid JSON: {exc.msg}")
+            continue
+        if not isinstance(raw, dict):
+            report.error(name, 0, "", "", "must be a JSON object")
+            continue
+        try:
+            context = ConfigContextFile.model_validate(raw)
+        except ValidationError as exc:
+            for error in exc.errors():
+                column = ".".join(str(part) for part in error["loc"])
+                if error["type"] == "missing":
+                    report.error(name, 0, column, "", "is required")
+                else:
+                    report.error(name, 0, column, _scalar(error["input"]), _describe(error))
+            continue
+
+        if (first := first_name.setdefault(context.name, name)) != name:
+            message = f"duplicate config context name, first used in {first}"
+            report.error(name, 0, "name", context.name, message)
+        for index, region in enumerate(context.regions):
+            if regions is not None and region not in regions:
+                message = f"region is not defined in {REGIONS}"
+                report.error(name, 0, f"regions.{index}", region, message)
+        for where in _secret_keys(context.data, "data"):
+            message = "looks like a credential; keep secrets out of the source of truth"
+            report.error(name, 0, where, "", message)
+        for key in IP_LIST_KEYS:
+            values = context.data.get(key)
+            if values is None:
+                continue
+            if not isinstance(values, list):
+                message = "must be a list of IP addresses"
+                report.error(name, 0, f"data.{key}", _scalar(values), message)
+                continue
+            for index, value in enumerate(values):
+                if not _is_ip_address(value):
+                    column = f"data.{key}.{index}"
+                    report.error(name, 0, column, _scalar(value), "is not an IP address")
+
+    report.rows_checked[CONFIG_CONTEXTS] = len(paths)
+
+
+# --- contacts --------------------------------------------------------------------------------
+
+
+def check_contacts(table: Table, report: Report) -> set[str]:
+    """Contact names are unique: assignments point at contacts by name."""
+    names = FirstSeen()
+    for line, row in table.rows:
+        if row["name"]:
+            _claim_unique(report, table, line, names, (row["name"],), "name", "contact name")
+    return {row["name"] for _, row in table.rows if row["name"]}
+
+
+def check_contact_assignments(
+    table: Table,
+    report: Report,
+    sites: set[str] | None,
+    contacts: set[str] | None,
+    roles: set[str] | None,
+) -> None:
+    """The object, contact and role exist; a contact holds a role at an object once (NetBox's
+    rule); an object has at most one primary contact per role.
+    """
+    seen, primaries = FirstSeen(), FirstSeen()
+
+    for line, row in table.rows:
+        kind, target, contact, role = (
+            row["object_type"],
+            row["object_name"],
+            row["contact"],
+            row["role"],
+        )
+        if kind == "site":
+            message = f"site is not defined in {SITES}"
+            _check_ref(report, table, line, "object_name", target, sites, message)
+        message = f"contact is not defined in {CONTACTS}"
+        _check_ref(report, table, line, "contact", contact, contacts, message)
+        message = f"contact role is not defined in {CONTACT_ROLES}"
+        _check_ref(report, table, line, "role", role, roles, message)
+
+        if kind and target and contact and role:
+            first = seen.claim((kind, target, contact, role), line)
+            if first is not None:
+                message = f"this contact already has this role here, on line {first}"
+                report.error(table.name, line, "contact", contact, message)
+        if row["priority"] == "primary" and kind and target and role:
+            first = primaries.claim((kind, target, role), line)
+            if first is not None:
+                message = f"{kind} {target!r} already has a primary {role!r}, on line {first}"
+                report.error(table.name, line, "priority", "primary", message)
+
+
 def validate_dataset(data_dir: Path) -> Report:
     """Check ``data_dir`` and return every problem found. Never raises on bad data."""
     report = Report()
@@ -1591,6 +1740,18 @@ def validate_dataset(data_dir: Path) -> Report:
         wlan_group_names = check_tree(wlan_groups, report, "WLAN group")
     if wireless_lans := load(data_dir / WIRELESS_LANS, WirelessLanRow, report):
         check_wireless_lans(wireless_lans, report, wlan_group_names, vlan_names, tenants)
+
+    load_config_contexts(data_dir, report, region_names)
+    contact_role_names: set[str] | None = None
+    contact_names: set[str] | None = None
+    if contact_roles := load(data_dir / CONTACT_ROLES, ContactRoleRow, report):
+        contact_role_names = check_tree(contact_roles, report, "contact role")
+    if contacts := load(data_dir / CONTACTS, ContactRow, report):
+        contact_names = check_contacts(contacts, report)
+    if assignments := load(data_dir / CONTACT_ASSIGNMENTS, ContactAssignmentRow, report):
+        check_contact_assignments(
+            assignments, report, site_names, contact_names, contact_role_names
+        )
 
     site_groups.report_unchecked(report)
     tenants.report_unchecked(report)

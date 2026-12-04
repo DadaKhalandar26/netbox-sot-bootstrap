@@ -4,8 +4,7 @@ Load a complete, synthetic global-enterprise NetBox Source of Truth from version
 CSV files. The data is validated before anything touches the API, and every re-run is idempotent.
 
 > **Status: work in progress.** The dataset is complete. The offline validator covers every
-> file up to and including wireless (`00_` → `28_`); the remaining files and the loader are next
-> (see [Roadmap](#roadmap)). This is a lab project;
+> file (`00_` → `30_`); the loader is next (see [Roadmap](#roadmap)). This is a lab project;
 > nothing here runs in production.
 
 ## The problem
@@ -53,7 +52,8 @@ A fictional enterprise, sized to behave like a real one.
 | Cluster types / vSphere clusters (one per DC) / ESX hosts in them | 1 / 6 / 18 | `22a_…`, `23_…`, `24_…` |
 | Virtual machines / their IP addresses | 60 / 60 | `25_…`, `26_…` |
 | WLAN groups / wireless LANs (corporate, guest, IoT per site) | 9 / 159 | `27_…`, `28_…` |
-| Config contexts (per region) | 4 | `29_config_context_*.json` |
+| Config contexts (DNS, NTP, syslog per region) | 4 | `29_config_context_*.json` |
+| Contact roles / contacts / site contact assignments | 3 / 38 / 124 | `29a_…`, `29b_…`, `30_…` |
 
 The `NN_` prefix *is* the load order: each file only references objects from lower numbers.
 A letter after the number (`07a_`, `07b_`) slots a file in between two numbers without
@@ -65,9 +65,11 @@ library file can be dropped in as is. They depend only on manufacturers and load
 `02_`. Their heights and depths drive the rack checks; their interface lists drive the
 port-channel and cable checks.
 
-**Known gap:** the files from `29_` onward still reference objects that `data/` does not
-define yet, such as contacts and contact roles. Circuits have no terminations yet, so they are
-not tied to a site.
+Config contexts use NetBox's own shape, one JSON file each: `name`, `weight`, `regions` (by
+name) and the settings under `data`. **No credentials live in `data/`:** the validator rejects
+config-context keys such as `community`, `password`, `secret` or `api_key`.
+
+**Known gap:** circuits have no terminations yet, so they are not tied to a site.
 
 Prefixes name their **site** and VLAN **VID**; the VLAN is that VID in the site's VLAN group.
 Clusters name their **site** too, and every VM IP is an explicit address (`10.1.51.11/24`),
@@ -88,15 +90,8 @@ netbox-sot validate -d path/to/data
 Every problem is reported at once, pointing at the exact file, line and column. Exit code `1`
 means errors, `0` means clean (warnings allowed), `2` means the folder does not exist.
 
-What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `02_manufacturers`,
-`05_sites`, `07_locations`, `07a_rack_roles`, `07b_rack_types`, `08_racks`, `09_providers`,
-`09a_circuit_types`, `10_provider_accounts`, `11_provider_networks`, `12_circuits`,
-`06_vlan_groups`, `12a_vrfs`, `12b_ipam_roles`, `13_vlans`, `14_prefix_scoped`,
-`15_prefixes_with_vlan`, `03_device_roles`, `04_device_platforms`, `device_types/`,
-`16_devices_with_rack`, `17_devices_with_rack_position`, `18_power_panels`, `19_power_feeds`,
-`20_pdus`, `21_portchannel`, `22_cables`, `22a_cluster_types`, `23_clusters`,
-`24_device_mapping`, `25_virtual_machines`, `26_vm_ip_assignment`, `27_wlan_groups`,
-`28_wireless_lans`):
+What it checks (every file in `data/`, from `00_tenants` to `30_contact_assignments`,
+including `device_types/` and the `29_config_context_*.json` files):
 
 | Check | Example error |
 |---|---|
@@ -126,6 +121,8 @@ What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `02_manufact
 | Clusters: type and site exist. Hosts: a defined device at its cluster's site, in one cluster only. VMs: site, cluster, platform exist; at the cluster's site; names unique; vCPUs ≥ 0.01, memory and disk whole MB | `is at site 'FR-PAR-BO1', but cluster 'DC1-CLUSTER' is at site 'FR-PAR-DC1'` |
 | VM addresses: a real address with a prefix length; the VM and VRF exist; unique per VRF; not an IPv4 network or broadcast address; inside a prefix of the VM's site in that VRF, with its length | `sits in 10.1.51.0/24, so it needs /24` |
 | Wireless LANs: SSID 1–32 characters and unique; NetBox's status, auth type and cipher choices; group and tenant exist; the VLAN is found by name, so that name must be in exactly one VLAN group; an open network has no cipher | `an open network has no encryption; use auto or leave it blank` |
+| Config contexts: valid JSON in NetBox's shape (unknown keys refused); names unique; regions exist; no credential-like keys; `dns` and `syslog` are lists of IP addresses | `looks like a credential; keep secrets out of the source of truth` |
+| Contacts: names unique, email format. Assignments: site, contact and role exist; a contact holds a role at a site once; one primary contact per role per site | `site 'FR-PAR-DC1' already has a primary 'Technical Lead', on line 2` |
 | Only one tenants / site groups file | `more than one tenant file; keep only one` |
 
 Design choices:
@@ -198,7 +195,7 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] Validator covers port channels and cables; ESX hosts gained 25G ports so fibre meets fibre
 - [x] Validator covers virtualization: cluster types, cluster sites, guest-OS platforms, explicit VM addresses
 - [x] Validator covers wireless: WLAN groups and wireless LANs (no data changes needed)
-- [ ] Extend the validator to the remaining files (`29_` → `30_`), defining what each one references
+- [x] Validator covers config contexts and contacts: every file in `data/` is now checked
 - [ ] Idempotent loader: ensure/upsert, dry-run (`plan`) mode, per-file change summary
 - [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
 - [ ] CLI: `validate` · `plan` · `apply`

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -217,6 +218,33 @@ GOOD_WIRELESS_LANS = [
     "LAB-WIFI,disabled,,,,,",  # group, VLAN and security are optional
 ]
 
+# Config context files: {file name: JSON object}.
+GOOD_CONFIG_CONTEXTS: dict[str, dict[str, object]] = {
+    "29_config_context_EU.json": {
+        "name": "EU",
+        "weight": 1000,
+        "regions": ["Europe"],
+        "data": {"dns": ["8.8.8.8"], "ntp": ["0.eu.pool.ntp.org"], "syslog": ["10.0.1.250"]},
+    },
+    # No regions: applies everywhere. Keys that merely contain "key" are not secrets.
+    "29_config_context_GLOBAL.json": {
+        "name": "GLOBAL",
+        "weight": 100,
+        "data": {"banner": "Authorised use only", "keyboard_layout": "us"},
+    },
+}
+CONTACT_ROLES_HEADER = "name,slug,description"
+CONTACTS_HEADER = "name,email"
+ASSIGNMENTS_HEADER = "object_type,object_name,contact,role,priority"
+GOOD_CONTACT_ROLES = ["Technical Lead,tech-lead,", "Operations Center (NOC),noc,"]
+GOOD_CONTACTS = ["Ariadne Moore,ariadne.moore@corp.example", "Finnian O'Shea,"]  # email optional
+GOOD_ASSIGNMENTS = [
+    "site,FR-PAR-DC1,Ariadne Moore,Technical Lead,primary",
+    "site,FR-PAR-DC1,Finnian O'Shea,Operations Center (NOC),secondary",
+    "site,FR-PAR-BO1,Ariadne Moore,Technical Lead,primary",
+    "site,FR-PAR-BO1,Finnian O'Shea,Technical Lead,",  # a second lead, not primary: allowed
+]
+
 # Files that point at sites, emptied by tests that shrink 05_sites.csv.
 SITE_DEPENDENT = {
     "07_locations.csv": LOCATIONS_HEADER,
@@ -236,6 +264,7 @@ SITE_DEPENDENT = {
     "25_virtual_machines.csv": VMS_HEADER,
     "26_vm_ip_assignment.csv": VM_ADDRESSES_HEADER,
     "28_wireless_lans.csv": WIRELESS_LANS_HEADER,
+    "30_contact_assignments.csv": ASSIGNMENTS_HEADER,
 }
 
 
@@ -287,7 +316,18 @@ def dataset(tmp_path: Path) -> Path:
     write(tmp_path, "26_vm_ip_assignment.csv", VM_ADDRESSES_HEADER, GOOD_VM_ADDRESSES)
     write(tmp_path, "27_wlan_groups.csv", WLAN_GROUPS_HEADER, GOOD_WLAN_GROUPS)
     write(tmp_path, "28_wireless_lans.csv", WIRELESS_LANS_HEADER, GOOD_WIRELESS_LANS)
+    for name, context in GOOD_CONFIG_CONTEXTS.items():
+        write_config_context(tmp_path, name, context)
+    write(tmp_path, "29a_contact_roles.csv", CONTACT_ROLES_HEADER, GOOD_CONTACT_ROLES)
+    write(tmp_path, "29b_contacts.csv", CONTACTS_HEADER, GOOD_CONTACTS)
+    write(tmp_path, "30_contact_assignments.csv", ASSIGNMENTS_HEADER, GOOD_ASSIGNMENTS)
     return tmp_path
+
+
+def write_config_context(folder: Path, name: str, context: object) -> None:
+    """Write a config context file: a JSON value, or raw text when given a string."""
+    text = context if isinstance(context, str) else json.dumps(context, indent=4)
+    (folder / name).write_text(text, encoding="utf-8")
 
 
 def write_device_type(folder: Path, path: str, text: str) -> None:
@@ -344,6 +384,10 @@ def test_good_dataset_is_clean(dataset: Path) -> None:
         "26_vm_ip_assignment.csv": 3,
         "27_wlan_groups.csv": 2,
         "28_wireless_lans.csv": 3,
+        "29_config_context_*.json": 2,
+        "29a_contact_roles.csv": 2,
+        "29b_contacts.csv": 2,
+        "30_contact_assignments.csv": 4,
     }
 
 
@@ -1980,6 +2024,135 @@ def test_missing_wlan_groups_file_does_not_cascade(dataset: Path) -> None:
     assert (error.file, error.message) == ("27_wlan_groups.csv", "file not found")
 
 
+# --- config contexts ------------------------------------------------------------------------
+
+NEW_CONTEXT = "29_config_context_NEW.json"
+
+
+def context(**changes: object) -> dict[str, object]:
+    """A valid config context, with some keys changed (a value of None drops the key)."""
+    base: dict[str, object] = {"name": "NEW", "weight": 1000, "data": {"ntp": ["pool.ntp.org"]}}
+    base.update(changes)
+    return {key: value for key, value in base.items() if value is not None}
+
+
+def test_config_context_not_valid_json(dataset: Path) -> None:
+    write_config_context(dataset, NEW_CONTEXT, '{\n    "name": "NEW"\n    "weight": 1\n}\n')
+    error = only_error(dataset)  # the missing comma is noticed where "weight" starts
+    assert (error.file, error.line) == (NEW_CONTEXT, 3)
+    assert error.message.startswith("not valid JSON: ")
+
+
+def test_config_context_must_be_an_object(dataset: Path) -> None:
+    write_config_context(dataset, NEW_CONTEXT, [])
+    assert only_error(dataset).message == "must be a JSON object"
+
+
+@pytest.mark.parametrize(
+    ("changed", "column", "message"),
+    [
+        (context(weight=None), "weight", "is required"),
+        (context(weight=-1), "weight", "greater than or equal to 0"),
+        (context(region=["Europe"]), "region", "is not a known key; settings belong under data"),
+        (context(regions=["Antarctica"]), "regions.0", "region is not defined in 01_regions.csv"),
+        (context(name="EU"), "name", "duplicate config context name, first used in "),
+        (context(data={"dns": ["dns.google"]}), "data.dns.0", "is not an IP address"),
+        (context(data={"syslog": "10.0.1.250"}), "data.syslog", "must be a list of IP addresses"),
+    ],
+)
+def test_config_context_rules(
+    dataset: Path, changed: dict[str, object], column: str, message: str
+) -> None:
+    write_config_context(dataset, NEW_CONTEXT, changed)
+    error = only_error(dataset)
+    assert (error.file, error.column) == (NEW_CONTEXT, column)
+    assert message in error.message
+
+
+@pytest.mark.parametrize(
+    ("data", "column"),
+    [
+        ({"snmp_community": "EMEA-CORP"}, "data.snmp_community"),
+        ({"snmp": {"v2c": {"community": "public"}}}, "data.snmp.v2c.community"),
+        ({"users": [{"name": "ops", "password": "x"}]}, "data.users.0.password"),
+        ({"tacacs": {"secret": "x"}}, "data.tacacs.secret"),
+        ({"netbox_api_key": "x"}, "data.netbox_api_key"),
+    ],
+)
+def test_config_context_must_not_hold_secrets(
+    dataset: Path, data: dict[str, object], column: str
+) -> None:
+    write_config_context(dataset, NEW_CONTEXT, context(data=data))
+    error = only_error(dataset)
+    assert (error.column, error.message) == (
+        column,
+        "looks like a credential; keep secrets out of the source of truth",
+    )
+
+
+# --- contacts -------------------------------------------------------------------------------
+
+
+def test_duplicate_contact_name(dataset: Path) -> None:
+    rows = [*GOOD_CONTACTS, "Ariadne Moore,ariadne.m@corp.example"]
+    write(dataset, "29b_contacts.csv", CONTACTS_HEADER, rows)
+    error = only_error(dataset)
+    assert (error.line, error.message) == (4, "duplicate contact name, first used on line 2")
+
+
+def test_contact_email_format(dataset: Path) -> None:
+    write(dataset, "29b_contacts.csv", CONTACTS_HEADER, [*GOOD_CONTACTS, "Nora Whitlock,nora@"])
+    error = only_error(dataset)
+    assert (error.column, error.message) == (
+        "email",
+        "is not an email address such as name@corp.example",
+    )
+
+
+def test_duplicate_contact_role_slug(dataset: Path) -> None:
+    rows = [*GOOD_CONTACT_ROLES, "Tech Lead,tech-lead,"]
+    write(dataset, "29a_contact_roles.csv", CONTACT_ROLES_HEADER, rows)
+    assert only_error(dataset).message == "duplicate contact role slug, first used on line 2"
+
+
+def write_assignments(dataset: Path, *extra: str) -> None:
+    rows = [*GOOD_ASSIGNMENTS, *extra]
+    write(dataset, "30_contact_assignments.csv", ASSIGNMENTS_HEADER, rows)
+
+
+@pytest.mark.parametrize(
+    ("row", "column", "message"),
+    [
+        ("device,LEAF-01,Ariadne Moore,Technical Lead,", "object_type", "'site'"),
+        ("site,XX-NOPE-DC1,Ariadne Moore,Technical Lead,", "object_name", "site is not defined"),
+        ("site,FR-PAR-DC1,Nora Whitlock,Technical Lead,", "contact", "not defined in 29b_"),
+        ("site,FR-PAR-DC1,Ariadne Moore,Site Manager,", "role", "not defined in 29a_"),
+        ("site,FR-PAR-DC1,Ariadne Moore,Operations Center (NOC),main", "priority", "'tertiary'"),
+        (
+            "site,FR-PAR-DC1,Ariadne Moore,Technical Lead,",
+            "contact",
+            "this contact already has this role here, on line 2",
+        ),
+        (
+            "site,FR-PAR-DC1,Finnian O'Shea,Technical Lead,primary",
+            "priority",
+            "site 'FR-PAR-DC1' already has a primary 'Technical Lead', on line 2",
+        ),
+    ],
+)
+def test_contact_assignment_rules(dataset: Path, row: str, column: str, message: str) -> None:
+    write_assignments(dataset, row)
+    error = only_error(dataset)
+    assert (error.file, error.line, error.column) == ("30_contact_assignments.csv", 6, column)
+    assert message in error.message
+
+
+def test_missing_contacts_file_does_not_cascade(dataset: Path) -> None:
+    (dataset / "29b_contacts.csv").unlink()
+    error = only_error(dataset)
+    assert (error.file, error.message) == ("29b_contacts.csv", "file not found")
+
+
 # --- command line ---------------------------------------------------------------------------
 
 runner = CliRunner()
@@ -2047,4 +2220,8 @@ def test_real_dataset_is_clean(data_dir: Path) -> None:
         "26_vm_ip_assignment.csv",
         "27_wlan_groups.csv",
         "28_wireless_lans.csv",
+        "29_config_context_*.json",
+        "29a_contact_roles.csv",
+        "29b_contacts.csv",
+        "30_contact_assignments.csv",
     }

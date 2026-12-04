@@ -8,6 +8,7 @@ exist?", live in :mod:`netbox_sot_bootstrap.validate`.
 from __future__ import annotations
 
 import ipaddress
+import re
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
@@ -100,6 +101,19 @@ Ssid = Annotated[str, StringConstraints(min_length=1, max_length=32)]  # 802.11 
 WirelessLanStatus = Literal["active", "reserved", "disabled", "deprecated"]
 WirelessAuthType = Literal["open", "wep", "wpa-personal", "wpa-enterprise"]
 WirelessCipher = Literal["auto", "tkip", "aes"]
+
+
+# Contacts.
+def _check_email(value: str) -> str:
+    if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value) is None:
+        raise ValueError("is not an email address such as name@corp.example")
+    return value
+
+
+Email = Annotated[str, StringConstraints(max_length=254), AfterValidator(_check_email)]
+ContactPriority = Literal["primary", "secondary", "tertiary", "inactive"]
+# Only sites have contacts so far; NetBox allows many more object types.
+ContactObjectType = Literal["site"]
 
 # Virtualization. NetBox stores memory and disk in MB; vCPUs may be fractional.
 ClusterStatus = Literal["planned", "staging", "active", "decommissioning", "offline"]
@@ -472,6 +486,26 @@ class WirelessLanRow(Row):
     auth_cipher: WirelessCipher | None = None
 
 
+class ContactRoleRow(Row):
+    name: Name
+    slug: Slug
+    description: Description | None = None
+
+
+class ContactRow(Row):
+    # Assignments point at contacts by name, so names must be unique (checked in validate.py).
+    name: Name
+    email: Email | None = None
+
+
+class ContactAssignmentRow(Row):
+    object_type: ContactObjectType
+    object_name: Name
+    contact: Name
+    role: Name
+    priority: ContactPriority | None = None
+
+
 class VmAddressRow(Row):
     """An IP address on a VM interface. The interface is created by name if it is missing."""
 
@@ -510,3 +544,23 @@ class DeviceTypeFile(BaseModel):
     part_number: Annotated[str, StringConstraints(max_length=50)] | None = None
     is_full_depth: bool = True  # NetBox's default: the device blocks both rack faces
     interfaces: list[InterfaceTemplate] = Field(default_factory=list)
+
+
+# --- config contexts: one JSON file per context, in NetBox's own shape ------------------------
+
+
+class ConfigContextFile(BaseModel):
+    """One ``data/29_config_context_<name>.json`` file.
+
+    Unknown keys are refused, so a typo such as ``region`` is caught instead of silently
+    applying the context to every device. Only region assignment is used so far.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: Name
+    weight: Weight
+    data: dict[str, Any]
+    description: Description | None = None
+    is_active: bool = True
+    regions: list[Name] = Field(default_factory=list)

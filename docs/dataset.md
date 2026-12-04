@@ -21,7 +21,7 @@ This directory contains a synthetic enterprise inventory dataset for bootstrappi
 - **Virtualization Support:** vSphere cluster definitions with 60 VM templates across 6 DCs
 - **Wireless Infrastructure:** Regional WLAN groups with 159 SSID configurations
 - **Circuit Inventory:** 73 provider circuits (DIA, MPLS, Cloud Connect) with provider networks
-- **Configuration Contexts:** Regional DNS, NTP, SNMP, and Syslog settings for automated device configuration
+- **Configuration Contexts:** Regional DNS, NTP and Syslog settings (no credentials such as SNMP communities) for automated device configuration
 - **Automation-Ready:** All data structured for scripted imports, updates, and exports
 
 ---
@@ -140,7 +140,7 @@ The enterprise footprint is organized across **12 regions** with **59 new sites*
 
 | File | Description |
 |------|---|
-| `02_config_context_AMER-CONFIG.json` | Americas: DNS, NTP, SNMP, Syslog servers |
+| `02_config_context_AMER-CONFIG.json` | Americas: DNS, NTP, Syslog servers (SNMP credentials are no longer stored) |
 | `02_config_context_EMEA-CONFIG.json` | Europe/ME/Africa: Regional service endpoints |
 | `02_config_context_APAC-CONFIG.json` | Asia Pacific: Regional service endpoints |
 | `02_config_context_ME-AFRICA-CONFIG.json` | Middle East & Africa: Regional service endpoints |
