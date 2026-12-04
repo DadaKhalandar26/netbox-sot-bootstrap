@@ -1,6 +1,7 @@
 ---
 # Minimal definition: the community devicetype-library entry is not in legacy/.
-# Interfaces are the four onboard ports the dataset cables to the leaf switches.
+# Gig-E 1-4 are the onboard 1G copper ports. SFP28 1-4 are two 2-port 25G adapters; the
+# dataset cables these to the leaf switches.
 manufacturer: HPE
 model: ProLiant DL380 Gen10
 slug: hpe-proliant-dl380-gen10
@@ -16,3 +17,11 @@ interfaces:
     type: 1000base-t
   - name: Gig-E 4
     type: 1000base-t
+  - name: SFP28 1
+    type: 25gbase-x-sfp28
+  - name: SFP28 2
+    type: 25gbase-x-sfp28
+  - name: SFP28 3
+    type: 25gbase-x-sfp28
+  - name: SFP28 4
+    type: 25gbase-x-sfp28

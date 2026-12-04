@@ -4,7 +4,7 @@ Load a complete, synthetic global-enterprise NetBox Source of Truth from version
 CSV files. The data is validated before anything touches the API, and every re-run is idempotent.
 
 > **Status: work in progress.** The dataset is complete. The offline validator covers every
-> file up to and including power (`00_` → `20_`); the remaining files and the loader are next
+> file up to and including cables (`00_` → `22_`); the remaining files and the loader are next
 > (see [Roadmap](#roadmap)). This is a lab project;
 > nothing here runs in production.
 
@@ -49,7 +49,7 @@ A fictional enterprise, sized to behave like a real one.
 | VLAN groups / VLANs (one group per site) | 59 / 362 | `06_vlan_groups.csv`, `13_vlans.csv` |
 | VRFs / prefix & VLAN roles | 2 / 6 | `12a_vrfs.csv`, `12b_ipam_roles.csv` |
 | Prefixes: regional containers / site prefixes | 24 / 362 | `14_…`, `15_…` |
-| Cables / LAG members | 48 / 72 | `22_…`, `21_…` |
+| Port channels (24 LAGs + 48 members) / cables (leaf ↔ ESX host, 25G) | 72 / 48 | `21_…`, `22_…` |
 | Virtual machines | 60 | `25_virtual_machines.csv` |
 | Wireless LANs | 159 | `28_wireless_lans.csv` |
 | Config contexts (per region) | 4 | `29_config_context_*.json` |
@@ -61,10 +61,10 @@ renumbering the rest; sorted by name, `07_` < `07a_` < `07b_` < `08_`.
 Device types are one YAML file per model in the community
 [devicetype-library](https://github.com/netbox-community/devicetype-library) format, so a
 library file can be dropped in as is. They depend only on manufacturers and load right after
-`02_`. Their heights and depths drive the rack checks; their interface lists will drive the
-cable and port-channel checks.
+`02_`. Their heights and depths drive the rack checks; their interface lists drive the
+port-channel and cable checks.
 
-**Known gap:** the files from `21_` onward still reference objects that `data/` does not
+**Known gap:** the files from `23_` onward still reference objects that `data/` does not
 define yet, such as contacts and contact roles. Circuits have no terminations yet, so they are
 not tied to a site.
 
@@ -91,7 +91,7 @@ What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `02_manufact
 `06_vlan_groups`, `12a_vrfs`, `12b_ipam_roles`, `13_vlans`, `14_prefix_scoped`,
 `15_prefixes_with_vlan`, `03_device_roles`, `04_device_platforms`, `device_types/`,
 `16_devices_with_rack`, `17_devices_with_rack_position`, `18_power_panels`, `19_power_feeds`,
-`20_pdus`):
+`20_pdus`, `21_portchannel`, `22_cables`):
 
 | Check | Example error |
 |---|---|
@@ -115,6 +115,9 @@ What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `02_manufact
 | Power panels: site and location exist, names unique per site. Feeds: panel and rack at the feed's site and location, names unique per panel | `power panel 'PANEL-A' is in location 'Room A', not 'Floor 01'` |
 | Feeds: NetBox's status, type, supply and phase choices; voltage not 0, amperage ≥ 1, utilisation 1–100 %; only DC may be negative, DC is never three-phase | `only a DC feed can have a negative voltage` |
 | PDUs are devices: same role, type, rack and unique-name checks; 0U, so a face and no position | `device type is not defined in device_types/APC/` |
+| Port channels: the device exists; a member is an interface of its device type, with the same type, and its LAG is defined **above** it on the same device; a LAG reuses no physical name and joins no other LAG | `device type 'Nexus 93180YC-FX' defines Ethernet1/3 as '25gbase-x-sfp28'` |
+| Cables: NetBox's cable types, statuses and length units; both ends are physical interfaces of their device types (never a LAG), each cabled once; a length needs a unit | `interface already has a cable, on line 4` |
+| A fibre cable never ends on a copper RJ-45 port (`*base-t`) | `a fibre cable (smf-os2) cannot end on a copper RJ-45 port (1000base-t)` |
 | Only one tenants / site groups file | `more than one tenant file; keep only one` |
 
 Design choices:
@@ -184,7 +187,8 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] Validator covers VLANs and prefixes: VRFs and roles defined; prefixes name their site
 - [x] Validator covers devices: device types as YAML, rack fit and unit clashes checked
 - [x] Validator covers power: panels, feeds and PDUs; PDUs moved to the APC AP8865 to match their feeds
-- [ ] Extend the validator to the remaining files (`21_` → `30_`), defining what each one references
+- [x] Validator covers port channels and cables; ESX hosts gained 25G ports so fibre meets fibre
+- [ ] Extend the validator to the remaining files (`23_` → `30_`), defining what each one references
 - [ ] Idempotent loader: ensure/upsert, dry-run (`plan`) mode, per-file change summary
 - [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
 - [ ] CLI: `validate` · `plan` · `apply`
