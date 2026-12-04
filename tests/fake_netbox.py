@@ -35,6 +35,8 @@ FOREIGN_KEYS: dict[str, str] = {
     "cluster": "virtualization.clusters",
     "virtual_machine": "virtualization.virtual-machines",
     "primary_ip4": "ipam.ip-addresses",
+    "contact": "tenancy.contacts",
+    "regions": "dcim.regions",  # a list of IDs (config contexts)
 }
 # fields whose target depends on the endpoint, as in NetBox ("group" of a site vs of a VLAN)
 FOREIGN_KEYS_BY_ENDPOINT: dict[str, dict[str, str]] = {
@@ -44,11 +46,19 @@ FOREIGN_KEYS_BY_ENDPOINT: dict[str, dict[str, str]] = {
     "circuits.circuits": {"type": "circuits.circuit-types"},
     "dcim.devices": {"role": "dcim.device-roles"},
     "virtualization.clusters": {"type": "virtualization.cluster-types"},
+    "wireless.wireless-lans": {"group": "wireless.wireless-lan-groups"},
+    "tenancy.contact-assignments": {"role": "tenancy.contact-roles"},
 }
 CHOICES = frozenset(
     {"status", "form_factor", "width", "face", "type", "supply", "phase", "feed_leg"}
     | {"poe_mode", "poe_type", "airflow", "weight_unit", "length_unit"}
+    | {"auth_type", "auth_cipher", "priority"}
 )
+# A generic reference (``*_type`` + ``*_id``): the endpoint each object type lives at.
+OBJECT_TYPES = {
+    "dcim.site": "dcim.sites",
+    "virtualization.vminterface": "virtualization.interfaces",
+}
 
 
 def target_of(endpoint: str, field: str) -> str | None:
@@ -141,11 +151,13 @@ class FakeNetBox:
             if end["object_id"] in cabled:
                 raise NetBoxError(f"interface {end['object_id']} already has a cable")
 
-    def _check_assigned(self, payload: Record) -> None:
-        target = payload.get("assigned_object_id")
-        on_vm = payload.get("assigned_object_type") == "virtualization.vminterface"
-        if on_vm and target not in self.tables["virtualization.interfaces"]:
-            raise NetBoxError(f"VM interface {target} does not exist")
+    def _check_generic(self, payload: Record) -> None:
+        """An IP's assigned object, a contact assignment's object: the pair must exist."""
+        for prefix in ("assigned_object", "object"):
+            endpoint = OBJECT_TYPES.get(payload.get(f"{prefix}_type"))
+            target = payload.get(f"{prefix}_id")
+            if endpoint is not None and target not in self.tables[endpoint]:
+                raise NetBoxError(f"{prefix}_id: {endpoint} {target} does not exist")
 
     def _check_primary_ip(self, payload: Record) -> None:
         """NetBox: a VM's primary IP must be assigned to one of that VM's interfaces."""
@@ -159,16 +171,21 @@ class FakeNetBox:
     def _clean(self, endpoint: str, payload: Record) -> Record:
         if endpoint == "dcim.cables" and "id" not in payload:
             self._check_cable_ends(payload)
-        if endpoint == "ipam.ip-addresses":
-            self._check_assigned(payload)
+        self._check_generic(payload)
         if endpoint == "virtualization.virtual-machines" and payload.get("primary_ip4"):
             self._check_primary_ip(payload)
         stored = {k: v for k, v in payload.items() if k not in {"changelog_message", "id"}}
         for name, value in stored.items():
             target = target_of(endpoint, name)
-            if target is not None and value is not None and value not in self.tables[target]:
-                raise NetBoxError(f"{name}: related object {value} does not exist")
+            for item in value if isinstance(value, list) else [value]:
+                if target is not None and item is not None and item not in self.tables[target]:
+                    raise NetBoxError(f"{name}: related object {item} does not exist")
         return stored
+
+    def _nested(self, endpoint: str, object_id: int) -> Record:
+        target = self.tables[endpoint][object_id]
+        label = target.get("name") or target.get("model") or target.get("address")
+        return {"id": object_id, "name": label, "display": label}
 
     def _render(self, endpoint: str, stored: Record) -> Record:
         out: Record = {
@@ -178,10 +195,10 @@ class FakeNetBox:
         }
         for name, value in stored.items():
             target_endpoint = target_of(endpoint, name)
-            if target_endpoint is not None and value is not None:
-                target = self.tables[target_endpoint][value]
-                label = target.get("name") or target.get("model") or target.get("address")
-                out[name] = {"id": value, "name": label, "display": label}
+            if target_endpoint is not None and isinstance(value, list):
+                out[name] = [self._nested(target_endpoint, item) for item in value]
+            elif target_endpoint is not None and value is not None:
+                out[name] = self._nested(target_endpoint, value)
             elif name in CHOICES:
                 # NetBox returns a blank choice (a device with no face) as null.
                 out[name] = {"value": value, "label": str(value).title()} if value else None

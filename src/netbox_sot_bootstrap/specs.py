@@ -1,20 +1,22 @@
 """Which data file loads into which NetBox endpoint, and how its columns map to API fields.
 
-``SPECS`` is in load order. It covers ``00_`` → ``26_`` so far (organisation, sites, locations,
-racks, circuits, IPAM, device types with their component templates, devices, power, port
-channels, cables and virtualization); later files are added the same way.
+``SPECS`` is in load order and covers every data file, ``00_`` → ``30_``: organisation, sites,
+locations, racks, circuits, IPAM, device types with their component templates, devices, power,
+port channels, cables, virtualization, wireless, config contexts and contacts.
 
 Natural keys follow the validator's uniqueness rules: most objects by name; locations, racks and
 power panels by site and name; provider accounts and networks by provider and name; circuits by
 provider and circuit ID; VLANs by group and VID; prefixes by VRF and network; rack types by
 model; device types by manufacturer and model; templates by device type and name; power feeds
 by site, panel and name; interfaces by device and name; cables by their two ends; VM interfaces
-by VM and name; IP addresses by VRF and address (without the mask).
+by VM and name; IP addresses by VRF and address (without the mask); wireless LANs by SSID;
+contact assignments by object, contact and role.
 """
 
 from __future__ import annotations
 
 import ipaddress
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -31,6 +33,10 @@ from netbox_sot_bootstrap.models import (
     ClusterRow,
     ClusterTypeRow,
     ComponentTemplate,
+    ConfigContextFile,
+    ContactAssignmentRow,
+    ContactRoleRow,
+    ContactRow,
     DeviceRoleRow,
     DeviceRow,
     DeviceTypeFile,
@@ -60,6 +66,8 @@ from netbox_sot_bootstrap.models import (
     VlanRow,
     VmAddressRow,
     VrfRow,
+    WirelessLanGroupRow,
+    WirelessLanRow,
 )
 from netbox_sot_bootstrap.netbox import Record
 from netbox_sot_bootstrap.validate import (
@@ -69,6 +77,10 @@ from netbox_sot_bootstrap.validate import (
     CLUSTER_HOSTS,
     CLUSTER_TYPES,
     CLUSTERS,
+    CONFIG_CONTEXTS,
+    CONTACT_ASSIGNMENTS,
+    CONTACT_ROLES,
+    CONTACTS,
     CONTAINER_PREFIXES,
     DEVICE_ROLES,
     DEVICE_TYPES,
@@ -96,6 +108,8 @@ from netbox_sot_bootstrap.validate import (
     VLANS,
     VM_ADDRESSES,
     VRFS,
+    WIRELESS_LANS,
+    WLAN_GROUPS,
 )
 
 
@@ -646,6 +660,91 @@ def _primary_ip4(row: VmAddressRow) -> dict[str, Value]:
     return {"primary_ip4": Ref("ip-address", _ip_key(row.vrf, row.address))}
 
 
+# --- wireless, config contexts and contacts ----------------------------------------------------
+
+
+def _wireless_lan(data_dir: Path) -> Callable[[WirelessLanRow], dict[str, Value]]:
+    """A wireless LAN names its VLAN; ``13_vlans.csv`` says which group and VID that is (the
+    validator keeps VLAN names unique)."""
+    vlan_of = {
+        vlan.name: (vlan.group or "", str(vlan.vid))
+        for _, vlan in read_rows(data_dir / VLANS, VlanRow)
+    }
+
+    def desired(row: WirelessLanRow) -> dict[str, Value]:
+        vlan = None
+        if row.vlan is not None:
+            if row.vlan not in vlan_of:  # the validator reports this first
+                raise LoadError(f"VLAN {row.vlan!r} is not in {VLANS}")
+            vlan = Ref("vlan", vlan_of[row.vlan])
+        return {
+            "ssid": row.ssid,
+            "status": row.status,
+            "group": _ref("wlan-group", row.group),
+            "vlan": vlan,
+            "tenant": _ref("tenant", row.tenant),
+            "auth_type": _text(row.auth_type),  # NetBox takes "" for "none", not null
+            "auth_cipher": _text(row.auth_cipher),
+        }
+
+    return desired
+
+
+def _read_config_contexts(path: Path) -> list[tuple[int, ConfigContextFile]]:
+    """Every ``29_config_context_*.json`` file, in name order; ``path`` is the first."""
+    paths = sorted(path.parent.glob(CONFIG_CONTEXTS))
+    data = [json.loads(p.read_text(encoding="utf-8-sig")) for p in paths]
+    return [(0, ConfigContextFile.model_validate(item)) for item in data]
+
+
+def _config_context(row: ConfigContextFile) -> dict[str, Value]:
+    # The data is managed whole: a key removed from the file is removed in NetBox.
+    return {
+        "name": row.name,
+        "weight": row.weight,
+        "description": _text(row.description),
+        "is_active": row.is_active,
+        "regions": [Ref("region", (region,)) for region in row.regions],
+        "data": row.data,
+    }
+
+
+def _contact(row: ContactRow) -> dict[str, Value]:
+    return {"name": row.name, "email": _text(row.email)}
+
+
+# The dataset's object types, as NetBox names them, and the kind of Ref each one is.
+CONTACT_OBJECTS = {"site": ("dcim.site", "site")}
+
+
+def _contact_assignment_key(record: Record, key_of: KeyOf) -> Key:
+    """(object type, object's key, contact, role)."""
+    object_type = str(record["object_type"])
+    kinds = {netbox_type: kind for netbox_type, kind in CONTACT_OBJECTS.values()}
+    if object_type in kinds:
+        target = key_of(kinds[object_type], record["object_id"])
+    else:  # a contact on a device, circuit ...: never one of the dataset's rows
+        target = (str(record["object_id"]),)
+    role = record.get("role") or {}
+    return (object_type, *target, str(record["contact"]["name"]), str(role.get("name", "")))
+
+
+def _contact_assignment_row_key(row: ContactAssignmentRow) -> Key:
+    object_type, _ = CONTACT_OBJECTS[row.object_type]
+    return (object_type, row.object_name, row.contact, row.role)
+
+
+def _contact_assignment(row: ContactAssignmentRow) -> dict[str, Value]:
+    object_type, kind = CONTACT_OBJECTS[row.object_type]
+    return {
+        "object_type": object_type,
+        "object_id": Ref(kind, (row.object_name,)),
+        "contact": Ref("contact", (row.contact,)),
+        "role": Ref("contact-role", (row.role,)),
+        "priority": _text(row.priority),  # NetBox takes "" for "no priority", not null
+    }
+
+
 SPECS: tuple[Spec[Any], ...] = (
     Spec(
         file="*_site_groups.csv",
@@ -976,5 +1075,61 @@ SPECS: tuple[Spec[Any], ...] = (
         read=_read_primary_ips,
         title="primary IPv4",
         update_only=True,
+    ),
+    Spec(
+        file=WLAN_GROUPS,
+        model=WirelessLanGroupRow,
+        kind="wlan-group",
+        endpoint="wireless.wireless-lan-groups",
+        row_key=_name_only,
+        record_key=_by_name,
+        desired=_named,
+    ),
+    Spec(
+        file=WIRELESS_LANS,
+        model=WirelessLanRow,
+        kind="wireless-lan",
+        endpoint="wireless.wireless-lans",
+        row_key=lambda row: (row.ssid,),
+        record_key=lambda record, _: (str(record["ssid"]),),
+        desired=lambda row: {},  # replaced by bind(), which knows each VLAN's group and VID
+        bind=_wireless_lan,
+    ),
+    Spec(
+        file=CONFIG_CONTEXTS,
+        model=ConfigContextFile,
+        kind="config-context",
+        endpoint="extras.config-contexts",
+        row_key=_name_only,
+        record_key=_by_name,
+        desired=_config_context,
+        read=_read_config_contexts,
+    ),
+    Spec(
+        file=CONTACT_ROLES,
+        model=ContactRoleRow,
+        kind="contact-role",
+        endpoint="tenancy.contact-roles",
+        row_key=_name_only,
+        record_key=_by_name,
+        desired=_named,
+    ),
+    Spec(
+        file=CONTACTS,
+        model=ContactRow,
+        kind="contact",
+        endpoint="tenancy.contacts",
+        row_key=_name_only,
+        record_key=_by_name,
+        desired=_contact,
+    ),
+    Spec(
+        file=CONTACT_ASSIGNMENTS,
+        model=ContactAssignmentRow,
+        kind="contact-assignment",
+        endpoint="tenancy.contact-assignments",
+        row_key=_contact_assignment_row_key,
+        record_key=_contact_assignment_key,
+        desired=_contact_assignment,
     ),
 )
