@@ -1,5 +1,5 @@
 ---
-# Minimal definition: the community devicetype-library entry is not in legacy/.
+# Minimal definition written for this dataset, not copied from the community devicetype-library.
 # Gig-E 1-4 are the onboard 1G copper ports. SFP28 1-4 are two 2-port 25G adapters; the
 # dataset cables these to the leaf switches.
 manufacturer: HPE

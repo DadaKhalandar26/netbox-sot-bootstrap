@@ -1,12 +1,28 @@
 # netbox-sot-bootstrap
 
+[![ci](https://github.com/DadaKhalandar26/netbox-sot-bootstrap/actions/workflows/ci.yml/badge.svg)](https://github.com/DadaKhalandar26/netbox-sot-bootstrap/actions/workflows/ci.yml)
+
 Load a complete, synthetic global-enterprise NetBox Source of Truth from version-controlled
 CSV files. The data is validated before anything touches the API, and every re-run is idempotent.
 
-> **Status: work in progress.** The dataset is complete. The offline validator covers every
-> file (`00_` → `30_`), and so does the loader (`plan` / `apply`). CI loads the whole dataset
-> into a throwaway NetBox 4.6 and 4.7 on every pull request (see [Roadmap](#roadmap)). This is
-> a lab project; nothing here runs in production.
+> **Status: v1.0.0.** The offline validator and the loader (`plan` / `apply`) cover every data
+> file, `00_` → `30_` (3,289 rows). On every pull request, CI loads the whole dataset into a
+> throwaway NetBox 4.6 and 4.7 and proves that a second run changes nothing. This is a lab
+> project; nothing here runs in production. See [CHANGELOG.md](CHANGELOG.md).
+
+## Quick start
+
+```bash
+pip install -e .
+netbox-sot validate                # offline: checks every file in ./data
+cp .env.example .env               # set NETBOX_URL and NETBOX_TOKEN for an EMPTY lab NetBox
+netbox-sot plan                    # read-only: what would change
+netbox-sot apply                   # shows the plan, asks, then loads
+netbox-sot plan --detailed-exitcode   # exit 0: NetBox matches data/
+```
+
+The dataset is fictional. Load it into a NetBox you can throw away, never into one that holds
+real data: `apply` never deletes, but it does update objects whose names match the dataset.
 
 ## The problem
 
@@ -15,18 +31,19 @@ each other (region → site → location → rack → device → cable), usually
 through CSV uploads in the right order. One typo in a parent name fails a batch halfway,
 a re-run creates duplicates, and nobody can say whether the database still matches the files.
 
-## How it works (target design)
+## How it works
 
 Every run follows the same four beats:
 
-1. **Trigger:** a change to `data/` merged to `main`, or a manual run.
-2. **Pre-flight (offline):** every row matches a schema, every reference resolves to an
+1. **Pre-flight (offline):** every row matches a schema, every reference resolves to an
    object defined earlier in load order, names/slugs/VIDs are unique, prefixes are valid
    networks. Bad data fails here, before a single API call.
-3. **Execute:** files load in `NN_` order. Each object is *ensured*: created if missing,
+2. **Plan:** each row is compared with NetBox by its natural key, and the differences are shown
+   by name, field by field.
+3. **Apply:** files load in `NN_` order. Each object is *ensured*: created if missing,
    updated if its fields drifted, never deleted.
 4. **Verify:** object counts match the files, and an immediate second run reports
-   **zero changes** (the idempotency proof).
+   **zero changes** (the idempotency proof). CI does this on every pull request.
 
 ## Dataset
 
@@ -76,8 +93,6 @@ Prefixes name their **site** and VLAN **VID**; the VLAN is that VID in the site'
 Clusters name their **site** too, and every VM IP is an explicit address (`10.1.51.11/24`),
 never "the next free one", so a re-run assigns the same addresses.
 No file holds a NetBox database ID.
-Partial definitions live in `legacy/static_inventory/`. The validator covers files one at a
-time, and each new file brings its missing definitions with it.
 
 Background on the naming and addressing plan is in [`docs/dataset.md`](docs/dataset.md).
 
@@ -206,7 +221,7 @@ src/netbox_sot_bootstrap/  models.py (row schemas) · validate.py (checks) · cl
 tests/                     pytest, offline by default; test_integration.py needs a live NetBox
 ci/                        netbox-docker override for the integration job
 docs/                      dataset background
-legacy/                    earlier scripts + superseded dataset, reference only
+
 .github/workflows/ci.yml   lint, type-check, tests, integration, secret scan
 ```
 
@@ -247,8 +262,15 @@ gives them an empty NetBox with generated credentials (`ci/netbox-docker.overrid
 | `integration` | NetBox 4.6 and 4.7 from netbox-docker: full `apply`, one object per row, then `plan` and `apply` again find zero changes |
 | `secrets` | gitleaks scan of the working tree |
 
-Planned: an integration job that starts an ephemeral NetBox (netbox-docker), loads the
-dataset, asserts object counts, and proves a second run changes nothing.
+## Limitations
+
+- **Never deletes.** An object removed from `data/` stays in NetBox; remove it by hand.
+- **Circuits have no terminations** yet, so they are not tied to a site.
+- **Templates reach new devices only.** NetBox copies a device type's component templates when
+  a device is created, so a template added later is not added to existing devices.
+- **Only the fields a file sets are managed.** Tags, custom fields, comments and any column a
+  file leaves out are left as they are in NetBox.
+- **NetBox 4.2 or newer** (scope fields); CI tests 4.6 and 4.7.
 
 ## Roadmap
 
@@ -272,13 +294,14 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] Loader covers virtualization: clusters, hosts, VMs, VM interfaces and addresses (`22a_` → `26_`)
 - [x] Loader covers wireless, config contexts and contacts (`27_` → `30_`): every file loads
 - [x] Integration CI against netbox-docker (NetBox 4.6 + 4.7): load, count, re-run = zero changes
-- [ ] CLI complete: `validate` · `plan` · `apply` over every file
+- [x] CLI complete: `validate` · `plan` · `apply` over every file, `--version`; `legacy/` retired
+- [x] v1.0.0 released
 
-## Legacy
+## History
 
-`legacy/` holds the first-generation scripts and a smaller, superseded dataset. They are kept
-as a reference while their useful parts are ported into `src/`. They are not packaged, linted
-or tested, and will be deleted once the loader replaces them.
+Before v1.0.0, `legacy/` held the first-generation scripts and a smaller, superseded dataset.
+The validator and loader replaced them, so they were removed; the last version is at
+[`c79d846/legacy`](https://github.com/DadaKhalandar26/netbox-sot-bootstrap/tree/c79d846/legacy).
 
 ## License
 
