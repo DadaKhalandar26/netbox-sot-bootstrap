@@ -9,18 +9,34 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 SLUG_PATTERN = r"^[-a-z0-9_]+$"
+COLOR_PATTERN = r"^[0-9a-f]{6}$"  # NetBox stores colours as 6 lowercase hex digits, no '#'
 
 # Lengths match NetBox's model fields, so a row that passes here will not be truncated or
 # rejected by the API later.
 Name = Annotated[str, StringConstraints(min_length=1, max_length=100)]
 Slug = Annotated[str, StringConstraints(min_length=1, max_length=100, pattern=SLUG_PATTERN)]
 Description = Annotated[str, StringConstraints(max_length=200)]
+Color = Annotated[str, StringConstraints(pattern=COLOR_PATTERN)]
 
 # NetBox's choices for site and location status. The data must say it explicitly: no defaults.
 Status = Literal["planned", "staging", "active", "decommissioning", "retired"]
+
+# Racks have their own status list in NetBox: "staging" and "retired" are not rack statuses.
+RackStatus = Literal["reserved", "available", "planned", "active", "deprecated"]
+RackFormFactor = Literal[
+    "2-post-frame",
+    "4-post-frame",
+    "4-post-cabinet",
+    "wall-frame",
+    "wall-frame-vertical",
+    "wall-cabinet",
+    "wall-cabinet-vertical",
+]
+RackWidth = Literal[10, 19, 21, 23]  # inches
+RackHeight = Annotated[int, Field(ge=1, le=100)]  # rack units; NetBox's maximum is 100
 
 
 class Row(BaseModel):
@@ -75,3 +91,45 @@ class LocationRow(Row):
     parent: Name | None = None
     tenant: Name | None = None
     description: Description | None = None
+
+
+class ManufacturerRow(Row):
+    name: Name
+    slug: Slug
+    description: Description | None = None
+
+
+class RackRoleRow(Row):
+    name: Name
+    slug: Slug
+    color: Color
+    description: Description | None = None
+
+
+class RackTypeRow(Row):
+    manufacturer: Name
+    model: Name
+    slug: Slug
+    form_factor: RackFormFactor
+    width: RackWidth
+    u_height: RackHeight
+    description: Description | None = None
+
+    @field_validator("width", mode="before")
+    @classmethod
+    def width_as_number(cls, value: Any) -> Any:
+        # CSV cells are text, and Literal[19] does not match the string "19".
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value)
+        return value
+
+
+class RackRow(Row):
+    # A rack has no slug in NetBox. Location, tenant, role and type are optional there too.
+    name: Name
+    site: Name
+    status: RackStatus
+    location: Name | None = None
+    tenant: Name | None = None
+    role: Name | None = None
+    rack_type: Name | None = None

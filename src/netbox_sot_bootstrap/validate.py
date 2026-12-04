@@ -5,8 +5,8 @@ every row against its schema (:mod:`netbox_sot_bootstrap.models`), then checks t
 reference points at an object the dataset defines. It collects every problem and returns them
 all together, so one run shows everything that needs fixing.
 
-Covered so far: tenants, site groups, regions, sites and locations. More files are added one
-at a time.
+Covered so far: tenants, site groups, regions, manufacturers, sites, locations, rack roles,
+rack types and racks. More files are added one at a time.
 """
 
 from __future__ import annotations
@@ -22,7 +22,12 @@ from pydantic import BaseModel, ValidationError
 from pydantic_core import ErrorDetails
 
 from netbox_sot_bootstrap.models import (
+    COLOR_PATTERN,
     LocationRow,
+    ManufacturerRow,
+    RackRoleRow,
+    RackRow,
+    RackTypeRow,
     RegionRow,
     SiteGroupRow,
     SiteRow,
@@ -30,8 +35,12 @@ from netbox_sot_bootstrap.models import (
 )
 
 REGIONS = "01_regions.csv"
+MANUFACTURERS = "02_manufacturers.csv"
 SITES = "05_sites.csv"
 LOCATIONS = "07_locations.csv"
+RACK_ROLES = "07a_rack_roles.csv"
+RACK_TYPES = "07b_rack_types.csv"
+RACKS = "08_racks.csv"
 
 
 class Severity(StrEnum):
@@ -125,10 +134,14 @@ def read_table(path: Path, required: Iterable[str], report: Report) -> Table | N
 def _describe(error: ErrorDetails) -> str:
     """Turn a Pydantic error into a message a data editor understands."""
     kind = error["type"]
-    if kind in {"missing", "string_type"}:
+    if kind == "missing" or error["input"] is None:  # blank cells arrive as None
         return "must not be empty"
     if kind == "string_pattern_mismatch":
+        if error.get("ctx", {}).get("pattern") == COLOR_PATTERN:
+            return "must be 6 lowercase hex digits without '#', such as 9e9e9e"
         return "may only contain lowercase letters, digits, '-' and '_'"
+    if kind == "int_parsing":
+        return "must be a whole number"
     if kind == "literal_error":
         return f"must be one of {error.get('ctx', {}).get('expected', '')}"
     return error["msg"]
@@ -231,11 +244,26 @@ class Lookup:
             )
 
 
+def _check_ref(
+    report: Report,
+    table: Table,
+    line: int,
+    column: str,
+    value: str,
+    defined: set[str] | None,
+    message: str,
+) -> None:
+    """Report ``value`` if it is set but not in ``defined``. ``None`` means "cannot check"."""
+    if defined is not None and value and value not in defined:
+        report.error(table.name, line, column, value, message)
+
+
 def check_tree(table: Table, report: Report, what: str) -> set[str]:
     """Names and slugs are unique, and an optional ``parent`` is defined above its children.
 
-    Used for regions and site groups (which nest inside their own file) and for tenants
-    (which have no parent column, so only the uniqueness checks apply).
+    Used for regions and site groups (which nest inside their own file) and for tenants,
+    manufacturers and rack roles (which have no parent column, so only the uniqueness checks
+    apply).
     """
     every_name = {row["name"] for _, row in table.rows if row["name"]}
     names, slugs = FirstSeen(), FirstSeen()
@@ -271,9 +299,8 @@ def check_sites(
     names, slugs = FirstSeen(), FirstSeen()
 
     for line, row in table.rows:
-        region = row["region"]
-        if regions is not None and region and region not in regions:
-            report.error(table.name, line, "region", region, f"region is not defined in {REGIONS}")
+        message = f"region is not defined in {REGIONS}"
+        _check_ref(report, table, line, "region", row["region"], regions, message)
         if row["name"]:
             _claim_unique(report, table, line, names, (row["name"],), "name", "site name")
         if row["slug"]:
@@ -289,16 +316,18 @@ def check_locations(
     report: Report,
     sites: set[str] | None,
     tenants: Lookup,
-) -> None:
-    """Location names only need to be unique within their site, and a parent must share it."""
+) -> set[tuple[str, str]]:
+    """Location names only need to be unique within their site, and a parent must share it.
+
+    Returns every ``(site, location name)`` pair, which is how racks point at a location.
+    """
     every_key = {(row["site"], row["name"]) for _, row in table.rows}
     every_name = {name for _, name in every_key}
     names, slugs = FirstSeen(), FirstSeen()
 
     for line, row in table.rows:
         site, name, slug, parent = row["site"], row["name"], row["slug"], row["parent"]
-        if sites is not None and site and site not in sites:
-            report.error(table.name, line, "site", site, f"site is not defined in {SITES}")
+        _check_ref(report, table, line, "site", site, sites, f"site is not defined in {SITES}")
         if parent:
             if parent == name:
                 message = "a location cannot be its own parent"
@@ -324,6 +353,67 @@ def check_locations(
             )
         tenants.check(report, table.name, line, "tenant", row["tenant"])
 
+    return every_key
+
+
+def check_rack_types(table: Table, report: Report, manufacturers: set[str] | None) -> set[str]:
+    """Each rack type's manufacturer exists; models and slugs are unique in the whole file.
+
+    NetBox only needs a model to be unique per manufacturer, but racks name their type by
+    model alone, so two manufacturers sharing a model name would make that reference ambiguous.
+    """
+    models, slugs = FirstSeen(), FirstSeen()
+
+    for line, row in table.rows:
+        message = f"manufacturer is not defined in {MANUFACTURERS}"
+        _check_ref(report, table, line, "manufacturer", row["manufacturer"], manufacturers, message)
+        if row["model"]:
+            _claim_unique(report, table, line, models, (row["model"],), "model", "rack type model")
+        if row["slug"]:
+            _claim_unique(report, table, line, slugs, (row["slug"],), "slug", "rack type slug")
+
+    return {row["model"] for _, row in table.rows if row["model"]}
+
+
+def check_racks(
+    table: Table,
+    report: Report,
+    sites: set[str] | None,
+    locations: set[tuple[str, str]] | None,
+    tenants: Lookup,
+    rack_roles: set[str] | None,
+    rack_types: set[str] | None,
+) -> None:
+    """A rack's site, location (at that site), tenant, role and type all exist.
+
+    Rack names must be unique per site: devices find their rack by site and rack name.
+    """
+    location_names = {name for _, name in locations} if locations is not None else set()
+    names = FirstSeen()
+
+    for line, row in table.rows:
+        site, name, location = row["site"], row["name"], row["location"]
+        site_known = sites is None or site in sites
+        _check_ref(report, table, line, "site", site, sites, f"site is not defined in {SITES}")
+
+        # If the site itself is unknown, the site error above already explains the row.
+        if location and site_known and locations is not None and (site, location) not in locations:
+            if location in location_names:
+                message = f"location exists, but not at site {site!r}; it must be the same site"
+            else:
+                message = f"location is not defined in {LOCATIONS}"
+            report.error(table.name, line, "location", location, message)
+
+        if site and name:
+            _claim_unique(
+                report, table, line, names, (site, name), "name", "rack name at this site"
+            )
+        tenants.check(report, table.name, line, "tenant", row["tenant"])
+        message = f"rack role is not defined in {RACK_ROLES}"
+        _check_ref(report, table, line, "role", row["role"], rack_roles, message)
+        message = f"rack type is not defined in {RACK_TYPES}"
+        _check_ref(report, table, line, "rack_type", row["rack_type"], rack_types, message)
+
 
 def validate_dataset(data_dir: Path) -> Report:
     """Check ``data_dir`` and return every problem found. Never raises on bad data."""
@@ -334,14 +424,28 @@ def validate_dataset(data_dir: Path) -> Report:
     # When a file is missing or unreadable, references to it are skipped (None) rather than
     # reported row by row: the "file not found" error already says what is wrong.
     region_names: set[str] | None = None
+    manufacturer_names: set[str] | None = None
     site_names: set[str] | None = None
+    location_keys: set[tuple[str, str]] | None = None
+    rack_role_names: set[str] | None = None
+    rack_type_models: set[str] | None = None
 
     if regions := load(data_dir / REGIONS, RegionRow, report):
         region_names = check_tree(regions, report, "region")
+    if manufacturers := load(data_dir / MANUFACTURERS, ManufacturerRow, report):
+        manufacturer_names = check_tree(manufacturers, report, "manufacturer")
     if sites := load(data_dir / SITES, SiteRow, report):
         site_names = check_sites(sites, report, region_names, site_groups, tenants)
     if locations := load(data_dir / LOCATIONS, LocationRow, report):
-        check_locations(locations, report, site_names, tenants)
+        location_keys = check_locations(locations, report, site_names, tenants)
+    if rack_roles := load(data_dir / RACK_ROLES, RackRoleRow, report):
+        rack_role_names = check_tree(rack_roles, report, "rack role")
+    if rack_types := load(data_dir / RACK_TYPES, RackTypeRow, report):
+        rack_type_models = check_rack_types(rack_types, report, manufacturer_names)
+    if racks := load(data_dir / RACKS, RackRow, report):
+        check_racks(
+            racks, report, site_names, location_keys, tenants, rack_role_names, rack_type_models
+        )
 
     site_groups.report_unchecked(report)
     tenants.report_unchecked(report)

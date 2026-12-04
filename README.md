@@ -3,8 +3,9 @@
 Load a complete, synthetic global-enterprise NetBox Source of Truth from version-controlled
 CSV files. The data is validated before anything touches the API, and every re-run is idempotent.
 
-> **Status: work in progress.** The dataset is complete. The offline validator covers regions,
-> sites and locations; the loader is next (see [Roadmap](#roadmap)). This is a lab project;
+> **Status: work in progress.** The dataset is complete. The offline validator covers every
+> file up to and including racks (`00_` → `08_`); the remaining files and the loader are next
+> (see [Roadmap](#roadmap)). This is a lab project;
 > nothing here runs in production.
 
 ## The problem
@@ -36,7 +37,9 @@ A fictional enterprise, sized to behave like a real one.
 | Tenants / site groups | 1 / 3 | `00_tenants.csv`, `00_site_groups.csv` |
 | Regions (continent → country → state → city) | 148 | `01_regions.csv` |
 | Sites (DC / HQ / branch) | 59 | `05_sites.csv` |
+| Manufacturers | 5 | `02_manufacturers.csv` |
 | Locations (halls, MDFs, IDFs, floors) | 252 | `07_locations.csv` |
+| Rack roles / rack types | 4 / 4 | `07a_rack_roles.csv`, `07b_rack_types.csv` |
 | Racks | 264 | `08_racks.csv` |
 | Devices (network) + ESXi hosts | 351 + 18 | `16_…`, `17_…` |
 | Circuits | 73 | `12_circuits.csv` |
@@ -47,9 +50,11 @@ A fictional enterprise, sized to behave like a real one.
 | Config contexts (per region) | 4 | `29_config_context_*.json` |
 
 The `NN_` prefix *is* the load order: each file only references objects from lower numbers.
+A letter after the number (`07a_`, `07b_`) slots a file in between two numbers without
+renumbering the rest; sorted by name, `07_` < `07a_` < `07b_` < `08_`.
 
-**Known gap:** the files from `08_` onward still reference objects that `data/` does not
-define yet, such as rack types and roles, circuit types, VRFs, contacts and contact roles.
+**Known gap:** the files from `09_` onward still reference objects that `data/` does not
+define yet, such as circuit types, VRFs, contacts and contact roles.
 Partial definitions live in `legacy/static_inventory/`. The validator covers files one at a
 time, and each new file brings its missing definitions with it.
 
@@ -65,17 +70,20 @@ netbox-sot validate -d path/to/data
 Every problem is reported at once, pointing at the exact file, line and column. Exit code `1`
 means errors, `0` means clean (warnings allowed), `2` means the folder does not exist.
 
-What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `05_sites`, `07_locations`):
+What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `02_manufacturers`,
+`05_sites`, `07_locations`, `07a_rack_roles`, `07b_rack_types`, `08_racks`):
 
 | Check | Example error |
 |---|---|
 | Required columns present, rows the same width as the header | `row has 3 values but the header has 4` |
 | Required cells filled; slugs `^[-a-z0-9_]+$`; NetBox field lengths | `slug may only contain lowercase letters…` |
-| `status` is a NetBox choice (`planned`, `staging`, `active`, …) | `must be one of 'planned', 'staging', …` |
-| Names and slugs unique (locations: unique **per site**) | `duplicate region slug, first used on line 4` |
+| `status` is a NetBox choice; racks use NetBox's **rack** list (`reserved`, `available`, …) | `must be one of 'reserved', 'available', …` |
+| Rack roles: colour is 6 lowercase hex digits. Rack types: form factor, width (10/19/21/23"), height 1–100U | `must be 6 lowercase hex digits without '#'…` |
+| Names and slugs unique (locations and racks: unique **per site**; rack type models: unique in the file) | `duplicate region slug, first used on line 4` |
 | A region's or site group's parent is defined **above** it in the same file | `parent region is not defined in 01_regions.csv` |
 | A site's region, group and tenant exist; a location's site and tenant exist | `site is not defined in 05_sites.csv` |
-| A location's parent is at the **same site** | `parent location exists, but not at site …` |
+| A location's parent, and a rack's location, are at the **same site** | `location exists, but not at site …` |
+| A rack type's manufacturer exists; a rack's role, rack type and tenant exist | `rack type is not defined in 07b_rack_types.csv` |
 | Only one tenants / site groups file | `more than one tenant file; keep only one` |
 
 Design choices:
@@ -140,7 +148,8 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] Tooling: packaging, lint, type-check, tests, pre-commit, CI, secret scanning
 - [x] Offline validator for regions, sites, locations: row schemas + reference resolution
 - [x] First files self-contained (regions tree, tenants, site groups); CI fails on bad data
-- [ ] Extend the validator to the remaining files, defining what each one references
+- [x] Validator covers racks: rack roles and rack types defined, Panduit added to manufacturers
+- [ ] Extend the validator to the remaining files (`09_` → `30_`), defining what each one references
 - [ ] Idempotent loader: ensure/upsert, dry-run (`plan`) mode, per-file change summary
 - [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
 - [ ] CLI: `validate` · `plan` · `apply`
