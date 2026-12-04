@@ -1,0 +1,5 @@
+manufacturer,model,slug,form_factor,width,u_height,description
+APC,NetShelter SX,netshelter-sx,4-post-cabinet,19,42,42U server cabinet (compute racks)
+APC,NetShelter Wallmount,netshelter-wallmount,wall-cabinet,19,12,12U wall-mount cabinet (IDFs and floor closets)
+Panduit,Net-Access N-Type,net-access-n-type,4-post-cabinet,19,48,48U network cabinet (core and meet-me rooms)
+Panduit,Net-Access S-Type,net-access-s-type,4-post-cabinet,19,45,45U server/network cabinet (staging)

@@ -1,0 +1,5 @@
+name,slug,color,description
+Compute,compute,2196f3,Server and hypervisor racks
+Core Networking,core-networking,aa1409,"Core, spine and WAN edge racks"
+Edge/Access,edge-access,4caf50,Access-layer switching in IDFs and floor closets
+Staging,staging,9e9e9e,Racks for staging and burn-in of new equipment

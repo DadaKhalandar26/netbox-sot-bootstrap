@@ -6,6 +6,7 @@ names are unique, prefixes are valid) belong to the validator in src/.
 
 import csv
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -38,5 +39,6 @@ def test_json_parses(path: Path) -> None:
 
 @pytest.mark.parametrize("path", CSV_FILES, ids=lambda p: p.name)
 def test_file_carries_load_order_prefix(path: Path) -> None:
-    prefix = path.name.split("_", 1)[0]
-    assert prefix.isdigit() and len(prefix) == 2, "expected an NN_ load-order prefix"
+    # A letter slots a file in between two numbers without renumbering the rest:
+    # 07_locations < 07a_rack_roles < 07b_rack_types < 08_racks when sorted by name.
+    assert re.match(r"^\d{2}[a-z]?_", path.name), "expected an NN_ or NNa_ load-order prefix"
