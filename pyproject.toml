@@ -48,6 +48,11 @@ mypy_path = "src"
 packages = ["netbox_sot_bootstrap"]
 plugins = ["pydantic.mypy"]
 
+[[tool.mypy.overrides]]
+# pynetbox and requests ship no type hints; netbox.py wraps them behind a typed interface.
+module = ["pynetbox", "pynetbox.*", "requests", "requests.*"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"

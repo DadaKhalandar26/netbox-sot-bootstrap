@@ -4,8 +4,8 @@ Load a complete, synthetic global-enterprise NetBox Source of Truth from version
 CSV files. The data is validated before anything touches the API, and every re-run is idempotent.
 
 > **Status: work in progress.** The dataset is complete. The offline validator covers every
-> file (`00_` → `30_`); the loader is next (see [Roadmap](#roadmap)). This is a lab project;
-> nothing here runs in production.
+> file (`00_` → `30_`); the loader (`plan` / `apply`) covers `00_` → `08_` so far (see
+> [Roadmap](#roadmap)). This is a lab project; nothing here runs in production.
 
 ## The problem
 
@@ -136,11 +136,46 @@ Its first run found **49 errors**: 13 parent regions (for example *United States
 *Asia Pacific*) were used but never defined, and tenants and site groups had no file at all.
 Those were fixed in a separate data change, and CI now runs the validator on every push.
 
+## Load into NetBox: `plan` and `apply`
+
+```bash
+cp .env.example .env               # then set NETBOX_URL and NETBOX_TOKEN (needs write permission)
+netbox-sot plan                    # what would change; only reads from NetBox
+netbox-sot plan -v                 # ... and list every object to create
+netbox-sot apply                   # shows the plan, asks, then creates and updates
+netbox-sot apply --yes             # no question (CI)
+netbox-sot plan --detailed-exitcode   # exit 0 = NetBox matches data/, 2 = changes pending
+```
+
+Both commands run the validator first and stop before any API call if the data has errors.
+The loader currently covers `00_` → `08_`: tenants, site groups, regions, manufacturers,
+device roles, platforms, sites, VLAN groups, locations, rack roles, rack types and racks.
+Later files are added group by group.
+
+How it works:
+
+- **Ensure, never delete.** Each row is matched to a NetBox object by its natural key (its
+  name; for locations and racks, site + name; for rack types, the model). Missing objects are
+  created; objects whose fields differ are updated, sending only the fields that differ;
+  everything else is left alone. Objects that exist only in NetBox are never touched.
+- **Names in, IDs out.** References stay names in the data and become IDs only when a request
+  is sent. `plan` shows names, and marks a reference to an object it has yet to create `(new)`.
+- **Few requests.** Each endpoint is listed once; creates and updates go in batches of 100.
+  Parents are created in an earlier batch than their children (regions, site groups, locations).
+- **Safe to re-run.** If a request fails, the files before it stay loaded; the next run picks
+  up where it stopped. A run right after a successful `apply` reports zero changes.
+- **Traceable.** Every write carries the changelog message `netbox-sot apply` (NetBox 4.4+).
+
+Settings come from the environment or `.env` (git-ignored): `NETBOX_URL`, `NETBOX_TOKEN`,
+and `NETBOX_VERIFY_TLS=false` for a lab NetBox with a self-signed certificate. NetBox 4.2 or
+newer is required.
+
 ## Repository layout
 
 ```
 data/                      ordered dataset: the single input
 src/netbox_sot_bootstrap/  models.py (row schemas) · validate.py (checks) · cli.py
+                           engine.py (plan/apply) · specs.py (file → endpoint) · netbox.py (API)
 tests/                     pytest, offline by default
 docs/                      dataset background
 legacy/                    earlier scripts + superseded dataset, reference only
@@ -196,9 +231,10 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] Validator covers virtualization: cluster types, cluster sites, guest-OS platforms, explicit VM addresses
 - [x] Validator covers wireless: WLAN groups and wireless LANs (no data changes needed)
 - [x] Validator covers config contexts and contacts: every file in `data/` is now checked
-- [ ] Idempotent loader: ensure/upsert, dry-run (`plan`) mode, per-file change summary
+- [x] Loader engine: ensure/upsert, dry-run `plan`, per-file change summary; covers `00_` → `08_`
+- [ ] Loader covers `09_` → `30_` (circuits, IPAM, devices, power, cables, virtualization, …)
 - [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
-- [ ] CLI: `validate` · `plan` · `apply`
+- [ ] CLI complete: `validate` · `plan` · `apply` over every file
 
 ## Legacy
 

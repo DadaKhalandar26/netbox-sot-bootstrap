@@ -1,0 +1,361 @@
+"""Plan and apply: make NetBox match ``data/``, one file at a time, in load order.
+
+Every row is *ensured*: created if NetBox has no object with its natural key (a name, or a
+site and a name), updated if any field the row sets differs, and left alone otherwise. The
+loader never deletes, and it only compares the fields a row sets, so anything else in NetBox
+(other objects, extra fields, tags) is kept.
+
+References are written by name in the data and resolved to NetBox IDs only when a request is
+sent, through a :class:`Registry` of what NetBox already holds plus what this run creates. In
+``plan`` mode nothing is created, so a reference to an object that is still to be created shows
+as ``(new)`` instead of an ID.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Generic, TypeVar
+
+from netbox_sot_bootstrap.models import Row
+from netbox_sot_bootstrap.netbox import Api, NetBoxError, Record
+from netbox_sot_bootstrap.validate import Report, read_table
+
+Key = tuple[str, ...]
+BATCH_SIZE = 100  # objects per create/update request
+CHANGELOG_MESSAGE = "netbox-sot apply"  # shown in NetBox's changelog (NetBox 4.4+)
+
+
+class LoadError(Exception):
+    """The data cannot be loaded as it stands; the message says where and why."""
+
+
+@dataclass(frozen=True)
+class Ref:
+    """Another object, by its natural key: ``Ref("site", ("US-CHI-DC1",))``."""
+
+    kind: str
+    key: Key
+
+    def __str__(self) -> str:
+        return " / ".join(self.key)
+
+
+Value = str | int | None | Ref
+R = TypeVar("R", bound=Row)
+
+
+@dataclass(frozen=True)
+class Spec(Generic[R]):
+    """How one data file maps onto one NetBox endpoint."""
+
+    file: str  # a file name in data/, or a pattern such as *_tenants.csv
+    model: type[R]
+    kind: str  # the name other specs use in a Ref, such as "region"
+    endpoint: str  # app.endpoint, such as dcim.regions
+    row_key: Callable[[R], Key]  # the natural key of a row ...
+    record_key: Callable[[Record], Key]  # ... and of an object NetBox returns
+    desired: Callable[[R], dict[str, Value]]  # the fields this row sets, as the API names them
+    parent: Callable[[R], Key | None] | None = None  # same-kind parent, created first
+
+
+class Registry:
+    """What NetBox holds, by kind and natural key, plus what this run will create.
+
+    Each kind is listed from NetBox once, the first time it is needed.
+    """
+
+    def __init__(self, api: Api, specs: Iterable[Spec[Any]]) -> None:
+        self._api = api
+        self._sources = {spec.kind: (spec.endpoint, spec.record_key) for spec in specs}
+        self._records: dict[str, dict[Key, Record]] = {}
+        self._ambiguous: dict[str, set[Key]] = {}
+        self._pending: dict[str, set[Key]] = defaultdict(set)
+
+    def _load(self, kind: str) -> dict[Key, Record]:
+        if kind not in self._records:
+            endpoint, key_of = self._sources[kind]
+            found: dict[Key, Record] = {}
+            ambiguous: set[Key] = set()
+            for record in self._api.fetch_all(endpoint):
+                key = key_of(record)
+                if key in found:
+                    ambiguous.add(key)
+                found[key] = record
+            self._records[kind] = found
+            self._ambiguous[kind] = ambiguous
+        return self._records[kind]
+
+    def get(self, kind: str, key: Key) -> Record | None:
+        records = self._load(kind)
+        if key in self._ambiguous[kind]:
+            raise LoadError(
+                f"NetBox has more than one {kind} {' / '.join(key)!r}; "
+                "rename or delete the extra one so names stay unique"
+            )
+        return records.get(key)
+
+    def resolve(self, ref: Ref) -> int | None:
+        """The NetBox ID ``ref`` points at, or ``None`` if this run is still to create it."""
+        record = self.get(ref.kind, ref.key)
+        if record is not None:
+            return int(record["id"])
+        if ref.key in self._pending[ref.kind]:
+            return None
+        raise LoadError(f"{ref.kind} {str(ref)!r} is not in NetBox and not in data/")
+
+    def will_create(self, kind: str, key: Key) -> None:
+        self._pending[kind].add(key)
+
+    def store(self, kind: str, key: Key, record: Record) -> None:
+        self._load(kind)[key] = record
+        self._pending[kind].discard(key)
+
+
+class Action(StrEnum):
+    CREATE = "create"
+    UPDATE = "update"
+    UNCHANGED = "unchanged"
+
+
+@dataclass(frozen=True)
+class FieldChange:
+    name: str
+    old: str
+    new: str
+
+
+@dataclass(frozen=True)
+class Change:
+    action: Action
+    line: int
+    key: Key
+    row: Row = field(repr=False, compare=False)
+    fields: tuple[FieldChange, ...] = ()
+
+    @property
+    def label(self) -> str:
+        return " / ".join(self.key)
+
+
+@dataclass
+class FilePlan:
+    file: str  # the real file name, such as 00_tenants.csv
+    spec: Spec[Any]
+    changes: list[Change]
+
+    def count(self, action: Action) -> int:
+        return sum(1 for change in self.changes if change.action is action)
+
+
+@dataclass
+class Plan:
+    files: list[FilePlan] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)  # spec patterns with no file in data/
+
+    def total(self, action: Action) -> int:
+        return sum(file.count(action) for file in self.files)
+
+    @property
+    def has_changes(self) -> bool:
+        return any(c.action is not Action.UNCHANGED for f in self.files for c in f.changes)
+
+
+# --- comparing what NetBox holds with what a row wants -----------------------------------------
+
+
+def _current(value: Any) -> Any:
+    """An API value in the form the loader writes it: a nested object as its ID, a choice
+    (``{"value": "active", "label": "Active"}``) as its value, and a blank as ``""``."""
+    if isinstance(value, dict):
+        if "id" in value:
+            return value["id"]
+        if "value" in value:
+            return value["value"]
+    return "" if value is None else value
+
+
+def _shown(value: Any) -> str:
+    """An API value as a person reads it: names, not IDs."""
+    if isinstance(value, dict):
+        for key in ("display", "name", "value", "id"):
+            if value.get(key) not in (None, ""):
+                return str(value[key])
+    return "" if value is None else str(value)
+
+
+def _wanted(value: Value, registry: Registry) -> str:
+    if isinstance(value, Ref):
+        return f"{value} (new)" if registry.resolve(value) is None else str(value)
+    return "" if value is None else str(value)
+
+
+def _plan_row(spec: Spec[R], line: int, row: R, registry: Registry) -> Change:
+    key = spec.row_key(row)
+    desired = spec.desired(row)
+    record = registry.get(spec.kind, key)
+
+    if record is None:
+        registry.will_create(spec.kind, key)
+        set_fields = tuple(
+            FieldChange(name, "", _wanted(value, registry))
+            for name, value in desired.items()
+            if value not in (None, "")
+        )
+        return Change(Action.CREATE, line, key, row, set_fields)
+
+    changed: list[FieldChange] = []
+    for name, want in desired.items():
+        have = record.get(name)
+        if isinstance(want, Ref):
+            target = registry.resolve(want)
+            same = target is not None and _current(have) == target
+        else:
+            same = _current(have) == ("" if want is None else want)
+        if not same:
+            changed.append(FieldChange(name, _shown(have), _wanted(want, registry)))
+    action = Action.UPDATE if changed else Action.UNCHANGED
+    return Change(action, line, key, row, tuple(changed))
+
+
+def plan_file(
+    spec: Spec[R], file: str, rows: Sequence[tuple[int, R]], registry: Registry
+) -> FilePlan:
+    changes: list[Change] = []
+    for line, row in rows:
+        try:
+            changes.append(_plan_row(spec, line, row, registry))
+        except LoadError as exc:
+            raise LoadError(f"{file}:{line}: {exc}") from None
+    return FilePlan(file, spec, changes)
+
+
+# --- applying a file's plan ----------------------------------------------------------------------
+
+
+def _batches(items: Sequence[Record], size: int = BATCH_SIZE) -> Iterator[list[Record]]:
+    for start in range(0, len(items), size):
+        yield list(items[start : start + size])
+
+
+def _waves(spec: Spec[Any], creates: list[Change]) -> list[list[Change]]:
+    """Group new objects so that each parent is created in an earlier request than its children.
+
+    Parents come before children in the file (the validator checks that), so one pass works.
+    """
+    if spec.parent is None:
+        return [creates] if creates else []
+    depth: dict[Key, int] = {}
+    waves: list[list[Change]] = []
+    for change in creates:
+        parent = spec.parent(change.row)
+        level = depth[parent] + 1 if parent is not None and parent in depth else 0
+        depth[change.key] = level
+        if level == len(waves):
+            waves.append([])
+        waves[level].append(change)
+    return waves
+
+
+def _payload(values: dict[str, Value], registry: Registry) -> Record:
+    payload: Record = {}
+    for name, value in values.items():
+        if isinstance(value, Ref):
+            target = registry.resolve(value)
+            if target is None:  # cannot happen when files load in order; guard anyway
+                raise LoadError(f"{value.kind} {str(value)!r} has not been created yet")
+            payload[name] = target
+        else:
+            payload[name] = value
+    payload["changelog_message"] = CHANGELOG_MESSAGE
+    return payload
+
+
+def apply_file(api: Api, plan: FilePlan, registry: Registry) -> None:
+    spec = plan.spec
+    creates = [c for c in plan.changes if c.action is Action.CREATE]
+    for wave in _waves(spec, creates):
+        payloads = [_payload(spec.desired(change.row), registry) for change in wave]
+        for batch in _batches(payloads):
+            for record in api.create(spec.endpoint, batch):
+                registry.store(spec.kind, spec.record_key(record), record)
+
+    updates: list[Record] = []
+    for change in plan.changes:
+        if change.action is not Action.UPDATE:
+            continue
+        existing = registry.get(spec.kind, change.key)
+        assert existing is not None  # planned as an update, so NetBox has it
+        desired = spec.desired(change.row)
+        # Only the fields that differ are sent, so NetBox's changelog shows just those.
+        payload = _payload({f.name: desired[f.name] for f in change.fields}, registry)
+        updates.append({"id": existing["id"], **payload})
+    for batch in _batches(updates):
+        for record in api.update(spec.endpoint, batch):
+            registry.store(spec.kind, spec.record_key(record), record)
+
+
+# --- whole runs ----------------------------------------------------------------------------------
+
+
+def find_file(data_dir: Path, pattern: str) -> Path | None:
+    matches = sorted(data_dir.glob(pattern))
+    return matches[0] if matches else None
+
+
+def read_rows(path: Path, model: type[R]) -> list[tuple[int, R]]:
+    """Rows as models. Call after the validator passed, so every row is known to be valid."""
+    report = Report()
+    table = read_table(path, model.model_fields, report)
+    if table is None:
+        raise LoadError("; ".join(str(issue) for issue in report.issues))
+    return [(line, model.model_validate(row)) for line, row in table.rows]
+
+
+def _run(
+    api: Api,
+    data_dir: Path,
+    specs: Sequence[Spec[Any]],
+    apply: bool,
+    on_file: Callable[[FilePlan], None] | None,
+) -> Plan:
+    registry = Registry(api, specs)
+    result = Plan()
+    for spec in specs:
+        path = find_file(data_dir, spec.file)
+        if path is None:
+            result.missing.append(spec.file)
+            continue
+        file_plan = plan_file(spec, path.name, read_rows(path, spec.model), registry)
+        if apply:
+            try:
+                apply_file(api, file_plan, registry)
+            except (LoadError, NetBoxError) as exc:
+                # Files before this one are loaded; a re-run finds them unchanged.
+                raise LoadError(f"{path.name}: {exc}") from None
+        result.files.append(file_plan)
+        if on_file is not None:
+            on_file(file_plan)
+    return result
+
+
+def make_plan(api: Api, data_dir: Path, specs: Sequence[Spec[Any]]) -> Plan:
+    """What :func:`apply_changes` would do. Only reads from NetBox."""
+    return _run(api, data_dir, specs, apply=False, on_file=None)
+
+
+def apply_changes(
+    api: Api,
+    data_dir: Path,
+    specs: Sequence[Spec[Any]],
+    on_file: Callable[[FilePlan], None] | None = None,
+) -> Plan:
+    """Create and update objects file by file; returns what was done.
+
+    Each file is planned against NetBox as it is after the files before it were applied. If a
+    request fails the run stops there; running it again picks up where it stopped.
+    """
+    return _run(api, data_dir, specs, apply=True, on_file=on_file)
