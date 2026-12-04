@@ -1,18 +1,20 @@
 """Which data file loads into which NetBox endpoint, and how its columns map to API fields.
 
-``SPECS`` is in load order. It covers ``00_`` → ``22_`` so far (organisation, sites, locations,
+``SPECS`` is in load order. It covers ``00_`` → ``26_`` so far (organisation, sites, locations,
 racks, circuits, IPAM, device types with their component templates, devices, power, port
-channels and cables); later files are added the same way.
+channels, cables and virtualization); later files are added the same way.
 
 Natural keys follow the validator's uniqueness rules: most objects by name; locations, racks and
 power panels by site and name; provider accounts and networks by provider and name; circuits by
 provider and circuit ID; VLANs by group and VID; prefixes by VRF and network; rack types by
 model; device types by manufacturer and model; templates by device type and name; power feeds
-by site, panel and name; interfaces by device and name; cables by their two ends.
+by site, panel and name; interfaces by device and name; cables by their two ends; VM interfaces
+by VM and name; IP addresses by VRF and address (without the mask).
 """
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -25,6 +27,9 @@ from netbox_sot_bootstrap.models import (
     CableRow,
     CircuitRow,
     CircuitTypeRow,
+    ClusterHostRow,
+    ClusterRow,
+    ClusterTypeRow,
     ComponentTemplate,
     DeviceRoleRow,
     DeviceRow,
@@ -50,8 +55,10 @@ from netbox_sot_bootstrap.models import (
     SitePrefixRow,
     SiteRow,
     TenantRow,
+    VirtualMachineRow,
     VlanGroupRow,
     VlanRow,
+    VmAddressRow,
     VrfRow,
 )
 from netbox_sot_bootstrap.netbox import Record
@@ -59,6 +66,9 @@ from netbox_sot_bootstrap.validate import (
     CABLES,
     CIRCUIT_TYPES,
     CIRCUITS,
+    CLUSTER_HOSTS,
+    CLUSTER_TYPES,
+    CLUSTERS,
     CONTAINER_PREFIXES,
     DEVICE_ROLES,
     DEVICE_TYPES,
@@ -81,8 +91,10 @@ from netbox_sot_bootstrap.validate import (
     REGIONS,
     SITE_PREFIXES,
     SITES,
+    VIRTUAL_MACHINES,
     VLAN_GROUPS,
     VLANS,
+    VM_ADDRESSES,
     VRFS,
 )
 
@@ -545,6 +557,95 @@ def _cable_ends(row: CableRow) -> dict[str, Any]:
     }
 
 
+# --- virtualization ------------------------------------------------------------------------------
+# 24_ and the primary IPs only set a field on objects that other files create (Spec.update_only).
+
+
+def _cluster(row: ClusterRow) -> dict[str, Value]:
+    return {
+        "name": row.name,
+        "type": Ref("cluster-type", (row.type,)),
+        "status": row.status,
+        # NetBox 4.2+ scopes a cluster with a (type, id) pair instead of a site field.
+        "scope_type": "dcim.site" if row.site else None,
+        "scope_id": _ref("site", row.site),
+        "description": _text(row.description),
+    }
+
+
+def _cluster_host(row: ClusterHostRow) -> dict[str, Value]:
+    return {"cluster": Ref("cluster", (row.cluster_name,))}
+
+
+def _virtual_machine(row: VirtualMachineRow) -> dict[str, Value]:
+    return {
+        "name": row.name,
+        "site": Ref("site", (row.site,)),
+        "cluster": Ref("cluster", (row.cluster,)),
+        "platform": _ref("platform", row.platform),
+        "vcpus": None if row.vcpus is None else float(row.vcpus),
+        "memory": row.memory,  # MB, as is disk (NetBox 4.0+)
+        "disk": row.disk,
+        "tenant": _ref("tenant", row.tenant),
+        "description": _text(row.description),
+    }
+
+
+def _vm_interface_key(record: Record, _: KeyOf) -> Key:
+    return (str(record["virtual_machine"]["name"]), str(record["name"]))
+
+
+def _read_vm_interfaces(path: Path) -> list[tuple[int, VmAddressRow]]:
+    """One row per VM interface: the first address line that names it."""
+    seen: set[Key] = set()
+    rows = []
+    for line, row in read_rows(path, VmAddressRow):
+        if (row.vm_name, row.interface) not in seen:
+            seen.add((row.vm_name, row.interface))
+            rows.append((line, row))
+    return rows
+
+
+def _vm_interface(row: VmAddressRow) -> dict[str, Value]:
+    return {"virtual_machine": Ref("virtual-machine", (row.vm_name,)), "name": row.interface}
+
+
+def _ip_key(vrf: str | None, address: str) -> Key:
+    """(VRF, IP without its mask): an address entered with another mask is the same address."""
+    return (vrf or "", str(ipaddress.ip_interface(address).ip))
+
+
+def _ip_address_key(record: Record, _: KeyOf) -> Key:
+    vrf = record.get("vrf")
+    return _ip_key(str(vrf["name"]) if vrf else None, str(record["address"]))
+
+
+def _ip_address(row: VmAddressRow) -> dict[str, Value]:
+    return {
+        "address": row.address,
+        "vrf": _ref("vrf", row.vrf),
+        "status": row.status,
+        "tenant": _ref("tenant", row.tenant),
+        "description": _text(row.description),
+        "assigned_object_type": "virtualization.vminterface",
+        "assigned_object_id": Ref("vm-interface", (row.vm_name, row.interface)),
+    }
+
+
+def _read_primary_ips(path: Path) -> list[tuple[int, VmAddressRow]]:
+    """The IPv4 address of each VM that has exactly one; a VM with several is left to people."""
+    found: dict[str, list[tuple[int, VmAddressRow]]] = {}
+    for line, row in read_rows(path, VmAddressRow):
+        if ipaddress.ip_interface(row.address).version == 4:
+            found.setdefault(row.vm_name, []).append((line, row))
+    return [rows[0] for rows in found.values() if len(rows) == 1]
+
+
+def _primary_ip4(row: VmAddressRow) -> dict[str, Value]:
+    # NetBox takes only an address already assigned to one of the VM's own interfaces.
+    return {"primary_ip4": Ref("ip-address", _ip_key(row.vrf, row.address))}
+
+
 SPECS: tuple[Spec[Any], ...] = (
     Spec(
         file="*_site_groups.csv",
@@ -805,5 +906,75 @@ SPECS: tuple[Spec[Any], ...] = (
         record_key=_cable_key,
         desired=_cable,
         create_only=_cable_ends,
+    ),
+    Spec(
+        file=CLUSTER_TYPES,
+        model=ClusterTypeRow,
+        kind="cluster-type",
+        endpoint="virtualization.cluster-types",
+        row_key=_name_only,
+        record_key=_by_name,
+        desired=_named,
+    ),
+    Spec(
+        file=CLUSTERS,
+        model=ClusterRow,
+        kind="cluster",
+        endpoint="virtualization.clusters",
+        row_key=_name_only,
+        record_key=_by_name,
+        desired=_cluster,
+    ),
+    Spec(
+        file=CLUSTER_HOSTS,
+        model=ClusterHostRow,
+        kind="device",
+        endpoint="dcim.devices",
+        row_key=lambda row: (row.device_name,),
+        record_key=_device_key,
+        desired=_cluster_host,
+        update_only=True,
+    ),
+    Spec(
+        file=VIRTUAL_MACHINES,
+        model=VirtualMachineRow,
+        kind="virtual-machine",
+        endpoint="virtualization.virtual-machines",
+        row_key=_name_only,
+        record_key=_by_name,
+        desired=_virtual_machine,
+    ),
+    Spec(
+        file=VM_ADDRESSES,
+        model=VmAddressRow,
+        kind="vm-interface",
+        endpoint="virtualization.interfaces",
+        row_key=lambda row: (row.vm_name, row.interface),
+        record_key=_vm_interface_key,
+        desired=_vm_interface,
+        read=_read_vm_interfaces,
+        title="VM interfaces",
+    ),
+    Spec(
+        file=VM_ADDRESSES,
+        model=VmAddressRow,
+        kind="ip-address",
+        endpoint="ipam.ip-addresses",
+        row_key=lambda row: _ip_key(row.vrf, row.address),
+        record_key=_ip_address_key,
+        desired=_ip_address,
+        title="IP addresses",
+    ),
+    Spec(
+        file=VM_ADDRESSES,
+        model=VmAddressRow,
+        kind="virtual-machine",
+        endpoint="virtualization.virtual-machines",
+        row_key=lambda row: (row.vm_name,),
+        record_key=_by_name,
+        desired=_primary_ip4,
+        read=_read_primary_ips,
+        title="primary IPv4",
+        update_only=True,
     ),
 )

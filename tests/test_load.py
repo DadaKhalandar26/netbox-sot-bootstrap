@@ -42,11 +42,24 @@ def rows_in(data_dir: Path) -> dict[str, int]:
 # Rows of 21_portchannel.csv that add a physical port (which NetBox creates from the device
 # type's templates along with the device) to a LAG: updates, not creates.
 LAG_MEMBERS = 48
+CLUSTER_HOSTS = "24_device_mapping.csv"
+PRIMARY_IPS = "26_vm_ip_assignment.csv (primary IPv4)"
+
+
+def updates_on_empty_netbox(data_dir: Path) -> dict[str, int]:
+    """Rows that set fields on objects an earlier file (or NetBox itself) creates."""
+    counts = rows_in(data_dir)
+    return {
+        "21_portchannel.csv": LAG_MEMBERS,
+        CLUSTER_HOSTS: counts[CLUSTER_HOSTS],
+        PRIMARY_IPS: counts[PRIMARY_IPS],
+    }
 
 
 def creates_on_empty_netbox(data_dir: Path) -> dict[str, int]:
     counts = rows_in(data_dir)
-    counts["21_portchannel.csv"] -= LAG_MEMBERS
+    for label, updates in updates_on_empty_netbox(data_dir).items():
+        counts[label] -= updates
     return counts
 
 
@@ -91,6 +104,7 @@ def test_specs_sharing_a_kind_share_its_endpoint_and_keys() -> None:
         "16_devices_with_rack.csv",
         "17_devices_with_rack_position.csv",
         "20_pdus.csv",
+        CLUSTER_HOSTS,  # sets each host's cluster
     ]
 
 
@@ -104,7 +118,7 @@ def test_plan_on_empty_netbox_creates_every_row_and_writes_nothing(data_dir: Pat
     assert {f.label: f.count(Action.CREATE) for f in plan.files} == creates_on_empty_netbox(
         data_dir
     )
-    assert plan.total(Action.UPDATE) == LAG_MEMBERS
+    assert plan.total(Action.UPDATE) == sum(updates_on_empty_netbox(data_dir).values())
     assert plan.total(Action.UNCHANGED) == 0
     assert nb.writes == 0
     # Each kind is listed once, however many rows and files point at it.
@@ -140,7 +154,7 @@ def test_apply_then_plan_again_changes_nothing(data_dir: Path) -> None:
     nb = FakeNetBox()
     done = apply_changes(nb, data_dir, SPECS)
     assert done.total(Action.CREATE) == sum(creates_on_empty_netbox(data_dir).values())
-    assert done.total(Action.UPDATE) == LAG_MEMBERS
+    assert done.total(Action.UPDATE) == sum(updates_on_empty_netbox(data_dir).values())
 
     writes = nb.writes
     again = make_plan(nb, data_dir, SPECS)
@@ -506,6 +520,101 @@ def test_an_end_already_cabled_elsewhere_is_reported(data_dir: Path) -> None:
         apply_changes(nb, data_dir, SPECS)
 
 
+# --- virtualization ------------------------------------------------------------------------------
+
+CLUSTER = "US-CHI-DC1-ESX-CLUSTER"
+VM = "US-CHI-DC1-AD-01"
+VM_ADDRESSES = "26_vm_ip_assignment.csv"
+
+
+def _vm_interface(nb: FakeNetBox, vm: str, name: str) -> dict[str, Any]:
+    machine = nb.find("virtualization.virtual-machines", name=vm)
+    return nb.find("virtualization.interfaces", virtual_machine=machine["id"], name=name)
+
+
+def _add_line(path: Path, line: str) -> None:
+    path.write_text(path.read_text(encoding="utf-8").rstrip("\n") + f"\n{line}\n", "utf-8")
+
+
+def test_clusters_hold_their_hosts_and_vms(loaded: FakeNetBox) -> None:
+    site = loaded.find("dcim.sites", name="US-CHI-DC1")
+    cluster = loaded.find("virtualization.clusters", name=CLUSTER)
+    vsphere = loaded.find("virtualization.cluster-types", name="vSphere Cluster")
+    assert (cluster["type"], cluster["status"]) == (vsphere["id"], "active")
+    assert (cluster["scope_type"], cluster["scope_id"]) == ("dcim.site", site["id"])
+
+    host = loaded.find("dcim.devices", name="US-CHI-DC1-ESX-01")
+    assert host["cluster"] == cluster["id"]
+
+    vm = loaded.find("virtualization.virtual-machines", name=VM)
+    assert (vm["site"], vm["cluster"]) == (site["id"], cluster["id"])
+    assert vm["platform"] == loaded.find("dcim.platforms", name="Windows Server 2025")["id"]
+    assert (vm["vcpus"], vm["memory"], vm["disk"]) == (8.0, 16384, 1_000_000)
+
+
+def test_each_vm_gets_its_interface_address_and_primary_ipv4(loaded: FakeNetBox) -> None:
+    eth0 = _vm_interface(loaded, VM, "eth0")
+    corp = loaded.find("ipam.vrfs", name="CORP-VRF")
+    address = loaded.find("ipam.ip-addresses", address="10.1.51.11/24", vrf=corp["id"])
+    assert (address["assigned_object_type"], address["assigned_object_id"]) == (
+        "virtualization.vminterface",
+        eth0["id"],
+    )
+    # The fake, like NetBox, refuses a primary IP that is not on the VM's own interface.
+    vm = loaded.find("virtualization.virtual-machines", name=VM)
+    assert vm["primary_ip4"] == address["id"]
+    assert all(
+        v.get("primary_ip4") for v in loaded.tables["virtualization.virtual-machines"].values()
+    )
+
+
+def test_plan_on_empty_netbox_sets_clusters_and_primary_ips_as_updates(data_dir: Path) -> None:
+    plan = make_plan(FakeNetBox(), data_dir, SPECS)
+    hosts = next(f for f in plan.files if f.label == CLUSTER_HOSTS)
+    host = next(c for c in hosts.changes if c.key == ("US-CHI-DC1-ESX-01",))
+    assert host.action is Action.UPDATE  # 17_ creates the device; 24_ puts it in its cluster
+    assert host.fields == (FieldChange("cluster", "", f"{CLUSTER} (new)"),)
+
+    primaries = next(f for f in plan.files if f.label == PRIMARY_IPS)
+    primary = next(c for c in primaries.changes if c.key == (VM,))
+    assert primary.fields == (FieldChange("primary_ip4", "", "CORP-VRF / 10.1.51.11 (new)"),)
+
+
+def test_an_address_with_another_mask_is_corrected_not_duplicated(
+    loaded: FakeNetBox, data_dir: Path
+) -> None:
+    corp = loaded.find("ipam.vrfs", name="CORP-VRF")
+    address = loaded.find("ipam.ip-addresses", address="10.1.51.11/24", vrf=corp["id"])
+    address["address"] = "10.1.51.11/32"
+
+    plan = make_plan(loaded, data_dir, SPECS)
+    change = next(c for f in plan.files for c in f.changes if c.action is Action.UPDATE)
+    assert change.fields == (FieldChange("address", "10.1.51.11/32", "10.1.51.11/24"),)
+    apply_changes(loaded, data_dir, SPECS)
+    assert address["address"] == "10.1.51.11/24"
+    assert len(loaded.tables["ipam.ip-addresses"]) == 60
+
+
+def test_a_vm_with_two_ipv4_addresses_gets_no_primary(data_copy: Path) -> None:
+    _add_line(data_copy / VM_ADDRESSES, f"{VM},eth1,10.1.51.99/24,CORP-VRF,active,,Backup")
+    nb = FakeNetBox()
+    apply_changes(nb, data_copy, SPECS)
+
+    assert _vm_interface(nb, VM, "eth1")  # a second interface, created once
+    # Which of several addresses is primary is for people to pick, so none is set.
+    assert not nb.find("virtualization.virtual-machines", name=VM).get("primary_ip4")
+    other = nb.find("virtualization.virtual-machines", name="US-CHI-DC1-AD-02")
+    assert other["primary_ip4"]
+
+
+def test_a_host_that_no_file_creates_is_an_error(data_copy: Path) -> None:
+    _add_line(data_copy / CLUSTER_HOSTS, f"US-CHI-DC1-ESX-99,{CLUSTER}")
+    with pytest.raises(
+        LoadError, match=r"24_device_mapping\.csv:\d+: device 'US-CHI-DC1-ESX-99' is not in"
+    ):
+        make_plan(FakeNetBox(), data_copy, SPECS)
+
+
 # --- errors --------------------------------------------------------------------------------------
 
 
@@ -601,7 +710,8 @@ def test_cli_plan(fake_connect: FakeNetBox, data_dir: Path) -> None:
     result = runner.invoke(cli.app, ["plan", "-d", str(data_dir)])
     assert result.exit_code == 0, result.output
     creates = sum(creates_on_empty_netbox(data_dir).values())
-    assert f"Plan: {creates} to create, {LAG_MEMBERS} to update" in result.output
+    updates = sum(updates_on_empty_netbox(data_dir).values())
+    assert f"Plan: {creates} to create, {updates} to update" in result.output
     assert "not loaded yet" in result.output
     assert fake_connect.writes == 0
 
