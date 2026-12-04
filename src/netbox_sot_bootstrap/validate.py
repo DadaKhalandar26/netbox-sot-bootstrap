@@ -7,8 +7,8 @@ all together, so one run shows everything that needs fixing.
 
 Covered so far: tenants, site groups, regions, manufacturers, sites, locations, rack roles,
 rack types, racks, providers, circuit types, provider accounts, provider networks, circuits,
-VRFs, IPAM roles, VLAN groups, VLANs, prefixes, device roles, platforms, device types (YAML)
-and devices. More files are added one at a time.
+VRFs, IPAM roles, VLAN groups, VLANs, prefixes, device roles, platforms, device types (YAML),
+devices, power panels, power feeds and PDUs. More files are added one at a time.
 """
 
 from __future__ import annotations
@@ -37,7 +37,10 @@ from netbox_sot_bootstrap.models import (
     IpamRoleRow,
     LocationRow,
     ManufacturerRow,
+    PduRow,
     PlatformRow,
+    PowerFeedRow,
+    PowerPanelRow,
     PrefixRow,
     ProviderAccountRow,
     ProviderNetworkRow,
@@ -78,6 +81,9 @@ PLATFORMS = "04_device_platforms.csv"
 DEVICE_TYPES = "device_types"  # a folder of YAML files, one per model
 RACKED_DEVICES = "16_devices_with_rack.csv"
 HOSTS = "17_devices_with_rack_position.csv"
+POWER_PANELS = "18_power_panels.csv"
+POWER_FEEDS = "19_power_feeds.csv"
+PDUS = "20_pdus.csv"
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -881,6 +887,35 @@ class DeviceContext:
     units: dict[tuple[str, str, int, str], str] = field(default_factory=dict)  # -> device
 
 
+def _check_rack(
+    report: Report,
+    table: Table,
+    line: int,
+    site: str,
+    rack: str,
+    location: str,
+    racks: dict[tuple[str, str], RackInfo] | None,
+) -> RackInfo | None:
+    """``rack`` (if set) exists at ``site`` and, when the row names a location, is in it.
+
+    Call only when the site itself is known. Returns the rack, or ``None`` if there is none.
+    """
+    if not rack or racks is None:
+        return None
+    info = racks.get((site, rack))
+    if info is None:
+        if any(rack_name == rack for _, rack_name in racks):
+            message = f"rack exists, but not at site {site!r}; it must be the same site"
+        else:
+            message = f"rack is not defined in {RACKS}"
+        report.error(table.name, line, "rack", rack, message)
+        return None
+    if location and info.location and location != info.location:
+        message = f"rack {rack!r} is in location {info.location!r}, not {location!r}"
+        report.error(table.name, line, "location", location, message)
+    return info
+
+
 def _check_placement(
     report: Report,
     table: Table,
@@ -890,43 +925,32 @@ def _check_placement(
     device_type: DeviceTypeInfo | None,
 ) -> None:
     """The rack is at the device's site and location, and the device fits in free units."""
-    name, site, location = row["name"], row["site"], row["location"]
-    rack, face, position = row["rack"], row["face"], _as_int(row["position"])
+    name, site, rack, face = row["name"], row["site"], row["rack"], row["face"]
+    position_text = row.get("position", "")  # 20_pdus.csv has no position column
+    position = _as_int(position_text)
 
-    if row["position"] and not rack:
-        report.error(table.name, line, "position", row["position"], "a rack position needs a rack")
+    if position_text and not rack:
+        report.error(table.name, line, "position", position_text, "a rack position needs a rack")
         return
     if face and not rack:
         report.error(table.name, line, "face", face, "a rack face needs a rack")
         return
-    if row["position"] and not face:
+    if position_text and not face:
         report.error(table.name, line, "face", "", "a rack position needs a face (front or rear)")
         return
-    if not rack or ctx.racks is None:
-        return
 
-    info = ctx.racks.get((site, rack))
-    if info is None:
-        if any(rack_name == rack for _, rack_name in ctx.racks):
-            message = f"rack exists, but not at site {site!r}; it must be the same site"
-        else:
-            message = f"rack is not defined in {RACKS}"
-        report.error(table.name, line, "rack", rack, message)
-        return
-    if location and info.location and location != info.location:
-        message = f"rack {rack!r} is in location {info.location!r}, not {location!r}"
-        report.error(table.name, line, "location", location, message)
-    if position is None or device_type is None or face not in {"front", "rear"}:
+    info = _check_rack(report, table, line, site, rack, row["location"], ctx.racks)
+    if info is None or position is None or device_type is None or face not in {"front", "rear"}:
         return
 
     if device_type.u_height == 0:
         message = "a 0U device type cannot have a rack position"
-        report.error(table.name, line, "position", row["position"], message)
+        report.error(table.name, line, "position", position_text, message)
         return
     top = position + math.ceil(device_type.u_height) - 1
     if info.height is not None and top > info.height:
         message = f"needs U{position} to U{top}, but rack {rack!r} is only {info.height}U"
-        report.error(table.name, line, "position", row["position"], message)
+        report.error(table.name, line, "position", position_text, message)
         return
 
     # A full-depth device blocks the same units on both faces of the rack.
@@ -985,6 +1009,81 @@ def check_devices(table: Table, report: Report, ctx: DeviceContext) -> None:
 
         if site_known:
             _check_placement(report, table, line, row, ctx, device_type)
+
+
+# --- power -----------------------------------------------------------------------------------
+
+
+def check_power_panels(
+    table: Table,
+    report: Report,
+    sites: set[str] | None,
+    locations: set[tuple[str, str]] | None,
+) -> dict[tuple[str, str], str]:
+    """A panel's site and location (at that site) exist; names are unique per site, as in NetBox.
+
+    Returns ``{(site, panel name): location}``, which is how feeds find their panel.
+    """
+    names = FirstSeen()
+
+    for line, row in table.rows:
+        site, name = row["site"], row["name"]
+        _check_ref(report, table, line, "site", site, sites, f"site is not defined in {SITES}")
+        if sites is None or site in sites:
+            _check_location(report, table, line, site, row["location"], locations)
+        if site and name:
+            what = "power panel name at this site"
+            _claim_unique(report, table, line, names, (site, name), "name", what)
+
+    return {(row["site"], row["name"]): row["location"] for _, row in table.rows if row["name"]}
+
+
+def check_power_feeds(
+    table: Table,
+    report: Report,
+    sites: set[str] | None,
+    locations: set[tuple[str, str]] | None,
+    panels: dict[tuple[str, str], str] | None,
+    racks: dict[tuple[str, str], RackInfo] | None,
+) -> None:
+    """A feed's panel and rack are at its site and location; names are unique per panel.
+
+    Electrical sense: only a DC feed may have a negative voltage (NetBox's rule), and a DC
+    feed has no phases, so it cannot be three-phase.
+    """
+    names = FirstSeen()
+
+    for line, row in table.rows:
+        name, site, panel, location = row["name"], row["site"], row["power_panel"], row["location"]
+        _check_ref(report, table, line, "site", site, sites, f"site is not defined in {SITES}")
+
+        # If the site itself is unknown, the site error above already explains the row.
+        if sites is None or site in sites:
+            _check_location(report, table, line, site, location, locations)
+            if panel and panels is not None:
+                if (site, panel) not in panels:
+                    if any(panel_name == panel for _, panel_name in panels):
+                        message = f"power panel exists, but not at site {site!r}"
+                        message += "; it must be the same site"
+                    else:
+                        message = f"power panel is not defined in {POWER_PANELS}"
+                    report.error(table.name, line, "power_panel", panel, message)
+                elif location and (where := panels[(site, panel)]) and where != location:
+                    message = f"power panel {panel!r} is in location {where!r}, not {location!r}"
+                    report.error(table.name, line, "location", location, message)
+            _check_rack(report, table, line, site, row["rack"], location, racks)
+
+        if row["supply"] == "dc" and row["phase"] == "three-phase":
+            message = "a DC feed has no phases; use single-phase or an AC supply"
+            report.error(table.name, line, "phase", row["phase"], message)
+        voltage = row["voltage"]
+        if row["supply"] == "ac" and voltage.startswith("-") and voltage[1:].isdigit():
+            message = "only a DC feed can have a negative voltage"
+            report.error(table.name, line, "voltage", voltage, message)
+
+        if site and panel and name:
+            what = "power feed name on this panel"
+            _claim_unique(report, table, line, names, (site, panel, name), "name", what)
 
 
 def validate_dataset(data_dir: Path) -> Report:
@@ -1073,6 +1172,14 @@ def validate_dataset(data_dir: Path) -> Report:
         check_devices(racked, report, devices)
     if hosts := load(data_dir / HOSTS, DeviceRow, report):
         check_devices(hosts, report, devices)
+
+    panel_locations: dict[tuple[str, str], str] | None = None
+    if panels := load(data_dir / POWER_PANELS, PowerPanelRow, report):
+        panel_locations = check_power_panels(panels, report, site_names, location_keys)
+    if feeds := load(data_dir / POWER_FEEDS, PowerFeedRow, report):
+        check_power_feeds(feeds, report, site_names, location_keys, panel_locations, rack_info)
+    if pdus := load(data_dir / PDUS, PduRow, report):
+        check_devices(pdus, report, devices)  # PDUs are devices: same names, racks and types
 
     site_groups.report_unchecked(report)
     tenants.report_unchecked(report)

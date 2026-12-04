@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -98,7 +99,12 @@ DEVICES_HEADER = (
 HOSTS_HEADER = (
     "name,role,description,device_type,manufacturer,site,location,rack,status,tenant,position,face"
 )
-GOOD_DEVICE_ROLES = ["Leaf Switch,leaf-switch,009688,", "Server,server,2196f3,", "AP,ap,8bc34a,"]
+GOOD_DEVICE_ROLES = [
+    "Leaf Switch,leaf-switch,009688,",
+    "Server,server,2196f3,",
+    "AP,ap,8bc34a,",
+    "PDU,pdu,37474f,",
+]
 GOOD_PLATFORMS = ["NX-OS,nx-os,Cisco,", "Linux,linux,,"]  # a platform's manufacturer is optional
 # Device type files: {path under device_types/: YAML text}.
 GOOD_DEVICE_TYPES = {
@@ -117,6 +123,9 @@ GOOD_DEVICE_TYPES = {
     "HPE/dl380.yaml": (
         "manufacturer: HPE\nmodel: ProLiant DL380 Gen10\nslug: hpe-dl380-gen10\nu_height: 2\n"
     ),  # is_full_depth defaults to true, as in NetBox
+    "APC/pdu.yaml": (
+        "manufacturer: APC\nmodel: AP8865\nslug: apc-ap8865\nu_height: 0\nis_full_depth: false\n"
+    ),
 }
 GOOD_DEVICES = [
     "LEAF-01,Leaf Switch,,Nexus 93180YC-FX,Cisco,FR-PAR-DC1,Room A,RK-01,active,NX-OS,,40,front",
@@ -129,6 +138,29 @@ GOOD_DEVICES = [
 ]
 GOOD_HOSTS = ["ESX-01,Server,,ProLiant DL380 Gen10,HPE,FR-PAR-DC1,Room A,RK-01,active,,1,front"]
 
+POWER_PANELS_HEADER = "name,site,location,description"
+POWER_FEEDS_HEADER = (
+    "name,site,location,power_panel,status,type,supply,phase,voltage,amperage,max_utilization,"
+    "rack,description"
+)
+PDUS_HEADER = "name,role,description,device_type,manufacturer,site,location,rack,status,tenant,face"
+GOOD_POWER_PANELS = [
+    "PANEL-A,FR-PAR-DC1,Room A,",
+    "PANEL-B,FR-PAR-DC1,Room A,",
+    "PANEL-A,FR-PAR-BO1,,",  # same name, other site: allowed; location optional
+]
+GOOD_POWER_FEEDS = [
+    "FEED-A,FR-PAR-DC1,Room A,PANEL-A,active,primary,ac,three-phase,208,30,80,RK-01,",
+    "FEED-B,FR-PAR-DC1,Room A,PANEL-B,active,redundant,ac,three-phase,208,30,80,RK-01,",
+    # Same name on another panel: allowed. DC with a negative voltage, no rack: allowed.
+    "FEED-A,FR-PAR-DC1,Room A,PANEL-B,planned,primary,dc,single-phase,-48,20,80,,",
+]
+GOOD_PDUS = [
+    # 0U on the rear rails: a face, no position; two PDUs may share a face.
+    "PDU-1A,PDU,,AP8865,APC,FR-PAR-DC1,Room A,RK-01,active,,rear",
+    "PDU-1B,PDU,,AP8865,APC,FR-PAR-DC1,Room A,RK-01,active,,rear",
+]
+
 # Files that point at sites, emptied by tests that shrink 05_sites.csv.
 SITE_DEPENDENT = {
     "07_locations.csv": LOCATIONS_HEADER,
@@ -138,6 +170,9 @@ SITE_DEPENDENT = {
     "15_prefixes_with_vlan.csv": SITE_PREFIXES_HEADER,
     "16_devices_with_rack.csv": DEVICES_HEADER,
     "17_devices_with_rack_position.csv": HOSTS_HEADER,
+    "18_power_panels.csv": POWER_PANELS_HEADER,
+    "19_power_feeds.csv": POWER_FEEDS_HEADER,
+    "20_pdus.csv": PDUS_HEADER,
 }
 
 
@@ -177,6 +212,9 @@ def dataset(tmp_path: Path) -> Path:
         write_device_type(tmp_path, path, text)
     write(tmp_path, "16_devices_with_rack.csv", DEVICES_HEADER, GOOD_DEVICES)
     write(tmp_path, "17_devices_with_rack_position.csv", HOSTS_HEADER, GOOD_HOSTS)
+    write(tmp_path, "18_power_panels.csv", POWER_PANELS_HEADER, GOOD_POWER_PANELS)
+    write(tmp_path, "19_power_feeds.csv", POWER_FEEDS_HEADER, GOOD_POWER_FEEDS)
+    write(tmp_path, "20_pdus.csv", PDUS_HEADER, GOOD_PDUS)
     return tmp_path
 
 
@@ -201,9 +239,9 @@ def test_good_dataset_is_clean(dataset: Path) -> None:
     assert report.rows_checked == {
         "01_regions.csv": 3,
         "02_manufacturers.csv": 4,
-        "03_device_roles.csv": 3,
+        "03_device_roles.csv": 4,
         "04_device_platforms.csv": 2,
-        "device_types/": 4,
+        "device_types/": 5,
         "05_sites.csv": 2,
         "07_locations.csv": 3,
         "07a_rack_roles.csv": 2,
@@ -222,6 +260,9 @@ def test_good_dataset_is_clean(dataset: Path) -> None:
         "15_prefixes_with_vlan.csv": 4,
         "16_devices_with_rack.csv": 4,
         "17_devices_with_rack_position.csv": 1,
+        "18_power_panels.csv": 3,
+        "19_power_feeds.csv": 3,
+        "20_pdus.csv": 2,
     }
 
 
@@ -1005,11 +1046,7 @@ def test_duplicate_interface_name_in_a_device_type(dataset: Path) -> None:
 
 
 def test_missing_device_types_folder_is_one_error(dataset: Path) -> None:
-    for path in GOOD_DEVICE_TYPES:
-        (dataset / "device_types" / path).unlink()
-    for maker in ("Cisco", "HPE"):
-        (dataset / "device_types" / maker).rmdir()
-    (dataset / "device_types").rmdir()
+    shutil.rmtree(dataset / "device_types")
     error = only_error(dataset)
     assert (error.file, error.message) == ("device_types/", "folder not found")
 
@@ -1242,6 +1279,227 @@ def test_rack_units_are_shared_across_device_files(dataset: Path) -> None:
     )
 
 
+# --- power panels ---------------------------------------------------------------------------
+
+
+def write_panels(dataset: Path, *extra: str) -> None:
+    write(dataset, "18_power_panels.csv", POWER_PANELS_HEADER, [*GOOD_POWER_PANELS, *extra])
+
+
+def test_power_panel_site_not_defined_is_one_error(dataset: Path) -> None:
+    write_panels(dataset, "PANEL-C,XX-NOPE-DC1,Room A,")
+    error = only_error(dataset)  # the location is not reported as well
+    assert (error.file, error.line, error.column) == ("18_power_panels.csv", 5, "site")
+
+
+def test_power_panel_location_must_be_at_its_site(dataset: Path) -> None:
+    write_panels(dataset, "PANEL-C,FR-PAR-BO1,Room A,")
+    error = only_error(dataset)
+    assert (error.column, error.message) == (
+        "location",
+        "location exists, but not at site 'FR-PAR-BO1'; it must be the same site",
+    )
+
+
+def test_duplicate_power_panel_name_at_one_site(dataset: Path) -> None:
+    write_panels(dataset, "PANEL-A,FR-PAR-DC1,,")
+    error = only_error(dataset)
+    assert (error.line, error.message) == (
+        5,
+        "duplicate power panel name at this site, first used on line 2",
+    )
+
+
+# --- power feeds ----------------------------------------------------------------------------
+
+
+def write_feeds(dataset: Path, *extra: str) -> None:
+    write(dataset, "19_power_feeds.csv", POWER_FEEDS_HEADER, [*GOOD_POWER_FEEDS, *extra])
+
+
+def feed(
+    name: str = "FEED-N",
+    site: str = "FR-PAR-DC1",
+    location: str = "Room A",
+    panel: str = "PANEL-A",
+    status: str = "active",
+    kind: str = "primary",
+    supply: str = "ac",
+    phase: str = "three-phase",
+    voltage: str = "208",
+    amperage: str = "30",
+    utilization: str = "80",
+    rack: str = "RK-01",
+) -> str:
+    """One 19_power_feeds.csv row; by default a valid feed from PANEL-A to RK-01."""
+    return (
+        f"{name},{site},{location},{panel},{status},{kind},{supply},{phase},{voltage},"
+        f"{amperage},{utilization},{rack},"
+    )
+
+
+@pytest.mark.parametrize(
+    ("row", "column", "message"),
+    [
+        (feed(status="retired"), "status", "'failed'"),
+        (feed(kind="backup"), "type", "'redundant'"),
+        (feed(supply="ups"), "supply", "'dc'"),
+        (feed(phase="split-phase"), "phase", "'three-phase'"),
+        (feed(voltage="0"), "voltage", "must not be 0"),
+        (feed(voltage="208V"), "voltage", "must be a whole number"),
+        (feed(amperage="0"), "amperage", "greater than or equal to 1"),
+        (feed(utilization="120"), "max_utilization", "less than or equal to 100"),
+        (feed(amperage=""), "amperage", "must not be empty"),
+    ],
+)
+def test_power_feed_row_schema(dataset: Path, row: str, column: str, message: str) -> None:
+    write_feeds(dataset, row)
+    error = only_error(dataset)
+    assert (error.line, error.column) == (5, column)
+    assert message in error.message
+
+
+def test_power_feed_panel_not_defined(dataset: Path) -> None:
+    write_feeds(dataset, feed(panel="PANEL-Z"))
+    error = only_error(dataset)
+    assert (error.column, error.message) == (
+        "power_panel",
+        "power panel is not defined in 18_power_panels.csv",
+    )
+
+
+def test_power_feed_panel_must_be_at_its_site(dataset: Path) -> None:
+    write_feeds(dataset, feed(site="FR-PAR-BO1", location="", panel="PANEL-B", rack=""))
+    assert only_error(dataset).message == (
+        "power panel exists, but not at site 'FR-PAR-BO1'; it must be the same site"
+    )
+
+
+def test_power_feed_location_must_match_its_panel(dataset: Path) -> None:
+    write_feeds(dataset, feed(location="Floor 01", rack=""))
+    error = only_error(dataset)
+    assert (error.column, error.message) == (
+        "location",
+        "power panel 'PANEL-A' is in location 'Room A', not 'Floor 01'",
+    )
+
+
+def test_power_feed_rack_not_defined(dataset: Path) -> None:
+    write_feeds(dataset, feed(rack="RK-99"))
+    error = only_error(dataset)
+    assert (error.column, error.message) == ("rack", "rack is not defined in 08_racks.csv")
+
+
+def test_power_feed_rack_must_be_at_its_site(dataset: Path) -> None:
+    write_feeds(dataset, feed(site="FR-PAR-BO1", location="", rack="RK-02"))
+    assert only_error(dataset).message == (
+        "rack exists, but not at site 'FR-PAR-BO1'; it must be the same site"
+    )
+
+
+def test_power_feed_location_must_match_its_rack(dataset: Path) -> None:
+    write_feeds(dataset, feed(rack="RK-02"))
+    error = only_error(dataset)
+    assert (error.column, error.message) == (
+        "location",
+        "rack 'RK-02' is in location 'Floor 01', not 'Room A'",
+    )
+
+
+def test_power_feed_site_not_defined_is_one_error(dataset: Path) -> None:
+    write_feeds(dataset, feed(site="XX-NOPE-DC1"))
+    error = only_error(dataset)  # location, panel and rack are not reported as well
+    assert (error.column, error.value) == ("site", "XX-NOPE-DC1")
+
+
+def test_ac_power_feed_cannot_have_a_negative_voltage(dataset: Path) -> None:
+    write_feeds(dataset, feed(voltage="-208"))
+    error = only_error(dataset)
+    assert (error.column, error.message) == (
+        "voltage",
+        "only a DC feed can have a negative voltage",
+    )
+
+
+def test_dc_power_feed_cannot_be_three_phase(dataset: Path) -> None:
+    write_feeds(dataset, feed(supply="dc", voltage="-48"))
+    error = only_error(dataset)
+    assert (error.column, error.message) == (
+        "phase",
+        "a DC feed has no phases; use single-phase or an AC supply",
+    )
+
+
+def test_duplicate_power_feed_name_on_one_panel(dataset: Path) -> None:
+    write_feeds(dataset, feed(name="FEED-A"))
+    error = only_error(dataset)
+    assert (error.line, error.message) == (
+        5,
+        "duplicate power feed name on this panel, first used on line 2",
+    )
+
+
+def test_missing_power_panels_file_does_not_cascade(dataset: Path) -> None:
+    (dataset / "18_power_panels.csv").unlink()
+    error = only_error(dataset)
+    assert (error.file, error.message) == ("18_power_panels.csv", "file not found")
+
+
+# --- PDUs -----------------------------------------------------------------------------------
+
+
+def write_pdus(dataset: Path, *extra: str) -> None:
+    write(dataset, "20_pdus.csv", PDUS_HEADER, [*GOOD_PDUS, *extra])
+
+
+def pdu(
+    name: str = "PDU-2A",
+    device_type: str = "AP8865",
+    site: str = "FR-PAR-DC1",
+    location: str = "Room A",
+    rack: str = "RK-01",
+    face: str = "rear",
+) -> str:
+    """One 20_pdus.csv row; by default a valid 0U PDU on the rear of RK-01."""
+    return f"{name},PDU,,{device_type},APC,{site},{location},{rack},active,,{face}"
+
+
+def test_pdu_device_type_not_defined(dataset: Path) -> None:
+    write_pdus(dataset, pdu(device_type="AP9572"))
+    error = only_error(dataset)
+    assert (error.file, error.column, error.message) == (
+        "20_pdus.csv",
+        "device_type",
+        "device type is not defined in device_types/APC/",
+    )
+
+
+def test_pdu_name_must_not_repeat_a_device_name(dataset: Path) -> None:
+    write_pdus(dataset, pdu(name="LEAF-01"))
+    assert only_error(dataset).message == (
+        "duplicate device name, first used on 16_devices_with_rack.csv:2"
+    )
+
+
+def test_pdu_face_needs_a_rack(dataset: Path) -> None:
+    write_pdus(dataset, pdu(rack=""))
+    error = only_error(dataset)
+    assert (error.column, error.message) == ("face", "a rack face needs a rack")
+
+
+def test_pdu_rack_must_be_at_its_site(dataset: Path) -> None:
+    write_pdus(dataset, pdu(site="FR-PAR-BO1", location="", rack="RK-02"))
+    assert only_error(dataset).message == (
+        "rack exists, but not at site 'FR-PAR-BO1'; it must be the same site"
+    )
+
+
+def test_pdu_file_needs_no_position_column(dataset: Path) -> None:
+    # The fixture's 20_pdus.csv has no position column at all; it must still be clean.
+    assert "position" not in PDUS_HEADER.split(",")
+    assert validate_dataset(dataset).issues == []
+
+
 # --- command line ---------------------------------------------------------------------------
 
 runner = CliRunner()
@@ -1297,4 +1555,7 @@ def test_real_dataset_is_clean(data_dir: Path) -> None:
         "device_types/",
         "16_devices_with_rack.csv",
         "17_devices_with_rack_position.csv",
+        "18_power_panels.csv",
+        "19_power_feeds.csv",
+        "20_pdus.csv",
     }

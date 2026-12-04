@@ -98,7 +98,7 @@ The enterprise footprint is organized across **12 regions** with **59 new sites*
 |------|:----:|---|
 | `power_panels_new.csv` | 12 | Main power distribution panels (2 per DC × 6 DCs) |
 | `power_feeds_new.csv` | 48 | Primary + redundant feeds scoped to core racks |
-| `pdus_new.csv` | 24 | Rack-mounted PDUs (APC AP9572) with outlet mappings |
+| `pdus_new.csv` | 24 | Rack-mounted PDUs (APC AP8865: 0U, L21-30P three-phase 208 V 30 A, matching the feeds) |
 
 ### Connectivity & Cabling
 

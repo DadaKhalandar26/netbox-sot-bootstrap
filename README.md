@@ -4,7 +4,7 @@ Load a complete, synthetic global-enterprise NetBox Source of Truth from version
 CSV files. The data is validated before anything touches the API, and every re-run is idempotent.
 
 > **Status: work in progress.** The dataset is complete. The offline validator covers every
-> file up to and including devices (`00_` → `17_`); the remaining files and the loader are next
+> file up to and including power (`00_` → `20_`); the remaining files and the loader are next
 > (see [Roadmap](#roadmap)). This is a lab project;
 > nothing here runs in production.
 
@@ -38,11 +38,12 @@ A fictional enterprise, sized to behave like a real one.
 | Regions (continent → country → state → city) | 148 | `01_regions.csv` |
 | Sites (DC / HQ / branch) | 59 | `05_sites.csv` |
 | Manufacturers / device roles / platforms | 6 / 13 / 6 | `02_…`, `03_…`, `04_…` |
-| Device types (NetBox devicetype-library YAML) | 13 | `device_types/<Maker>/<model>.yaml` |
+| Device types (NetBox devicetype-library YAML) | 14 | `device_types/<Maker>/<model>.yaml` |
 | Locations (halls, MDFs, IDFs, floors) | 252 | `07_locations.csv` |
 | Rack roles / rack types | 4 / 4 | `07a_rack_roles.csv`, `07b_rack_types.csv` |
 | Racks | 264 | `08_racks.csv` |
 | Devices (network) + ESXi hosts | 351 + 18 | `16_…`, `17_…` |
+| Power panels / feeds / PDUs (2 panels, 2 feeds per core rack, 6 DCs) | 12 / 24 / 24 | `18_…`, `19_…`, `20_…` |
 | Providers / circuit types / accounts / provider networks | 24 / 3 / 24 / 17 | `09_…`, `09a_…`, `10_…`, `11_…` |
 | Circuits | 73 | `12_circuits.csv` |
 | VLAN groups / VLANs (one group per site) | 59 / 362 | `06_vlan_groups.csv`, `13_vlans.csv` |
@@ -63,7 +64,7 @@ library file can be dropped in as is. They depend only on manufacturers and load
 `02_`. Their heights and depths drive the rack checks; their interface lists will drive the
 cable and port-channel checks.
 
-**Known gap:** the files from `18_` onward still reference objects that `data/` does not
+**Known gap:** the files from `21_` onward still reference objects that `data/` does not
 define yet, such as contacts and contact roles. Circuits have no terminations yet, so they are
 not tied to a site.
 
@@ -89,7 +90,8 @@ What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `02_manufact
 `09a_circuit_types`, `10_provider_accounts`, `11_provider_networks`, `12_circuits`,
 `06_vlan_groups`, `12a_vrfs`, `12b_ipam_roles`, `13_vlans`, `14_prefix_scoped`,
 `15_prefixes_with_vlan`, `03_device_roles`, `04_device_platforms`, `device_types/`,
-`16_devices_with_rack`, `17_devices_with_rack_position`):
+`16_devices_with_rack`, `17_devices_with_rack_position`, `18_power_panels`, `19_power_feeds`,
+`20_pdus`):
 
 | Check | Example error |
 |---|---|
@@ -110,6 +112,9 @@ What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `02_manufact
 | Device types: valid YAML, height in ½U steps, manufacturer exists, model unique per manufacturer, interface names unique | `duplicate interface name, first used at interfaces.0` |
 | A device's role, type (for its manufacturer), platform (same manufacturer), site, location and rack exist and agree; names unique across all device files | `rack 'RK-01' is in location 'Room A', not 'Floor 01'` |
 | A racked device fits below the top of its rack and shares no unit with another device (full-depth devices block both faces) | `U5 (rear) of rack 'RK-02' is already taken by 'SPINE-01'` |
+| Power panels: site and location exist, names unique per site. Feeds: panel and rack at the feed's site and location, names unique per panel | `power panel 'PANEL-A' is in location 'Room A', not 'Floor 01'` |
+| Feeds: NetBox's status, type, supply and phase choices; voltage not 0, amperage ≥ 1, utilisation 1–100 %; only DC may be negative, DC is never three-phase | `only a DC feed can have a negative voltage` |
+| PDUs are devices: same role, type, rack and unique-name checks; 0U, so a face and no position | `device type is not defined in device_types/APC/` |
 | Only one tenants / site groups file | `more than one tenant file; keep only one` |
 
 Design choices:
@@ -178,7 +183,8 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] Validator covers circuits: circuit types defined; 4 providers and their accounts added
 - [x] Validator covers VLANs and prefixes: VRFs and roles defined; prefixes name their site
 - [x] Validator covers devices: device types as YAML, rack fit and unit clashes checked
-- [ ] Extend the validator to the remaining files (`18_` → `30_`), defining what each one references
+- [x] Validator covers power: panels, feeds and PDUs; PDUs moved to the APC AP8865 to match their feeds
+- [ ] Extend the validator to the remaining files (`21_` → `30_`), defining what each one references
 - [ ] Idempotent loader: ensure/upsert, dry-run (`plan`) mode, per-file change summary
 - [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
 - [ ] CLI: `validate` · `plan` · `apply`
