@@ -81,6 +81,9 @@ class Spec(Generic[R]):
     # Built from the data folder at the start of a run, like ``bind``.
     implies: Callable[[Path], Callable[[R], list[tuple[str, Key, Record]]]] | None = None
     implied_by: Callable[[R], list[tuple[str, Key, Record]]] | None = None  # set by bound()
+    # Rows that only set fields on objects an earlier file creates (a host's cluster, a VM's
+    # primary IP): never created here. An object still to be created shows as an update.
+    update_only: bool = False
 
     def bound(self, data_dir: Path) -> Spec[R]:
         spec = self if self.bind is None else replace(self, desired=self.bind(data_dir))
@@ -158,6 +161,9 @@ class Registry:
 
     def implied(self, kind: str, key: Key) -> Record | None:
         return self._implied[kind].get(key)
+
+    def is_pending(self, kind: str, key: Key) -> bool:
+        return key in self._pending[kind]
 
     def store(self, kind: str, record: Record) -> None:
         """Remember an object NetBox just created or updated."""
@@ -273,6 +279,17 @@ def _plan_row(spec: Spec[R], line: int, row: R, registry: Registry) -> Change:
     desired = spec.desired(row)
     # An object NetBox will create along with its owner counts as existing: the row updates it.
     record = registry.get(spec.kind, key) or registry.implied(spec.kind, key)
+
+    if record is None and spec.update_only:
+        if not registry.is_pending(spec.kind, key):
+            raise LoadError(f"{spec.kind} {' / '.join(key)!r} is not in NetBox and not in data/")
+        # An earlier file creates it without these fields; apply then sets them.
+        set_fields = tuple(
+            FieldChange(name, "", _wanted(value, registry))
+            for name, value in desired.items()
+            if value not in (None, "")
+        )
+        return Change(Action.UPDATE, line, key, row, set_fields)
 
     if record is None:
         registry.will_create(spec.kind, key)

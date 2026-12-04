@@ -32,6 +32,9 @@ FOREIGN_KEYS: dict[str, str] = {
     "power_port": "dcim.power-port-templates",
     "device": "dcim.devices",
     "lag": "dcim.interfaces",
+    "cluster": "virtualization.clusters",
+    "virtual_machine": "virtualization.virtual-machines",
+    "primary_ip4": "ipam.ip-addresses",
 }
 # fields whose target depends on the endpoint, as in NetBox ("group" of a site vs of a VLAN)
 FOREIGN_KEYS_BY_ENDPOINT: dict[str, dict[str, str]] = {
@@ -40,6 +43,7 @@ FOREIGN_KEYS_BY_ENDPOINT: dict[str, dict[str, str]] = {
     "ipam.vlans": {"group": "ipam.vlan-groups", "role": "ipam.roles"},
     "circuits.circuits": {"type": "circuits.circuit-types"},
     "dcim.devices": {"role": "dcim.device-roles"},
+    "virtualization.clusters": {"type": "virtualization.cluster-types"},
 }
 CHOICES = frozenset(
     {"status", "form_factor", "width", "face", "type", "supply", "phase", "feed_leg"}
@@ -137,9 +141,28 @@ class FakeNetBox:
             if end["object_id"] in cabled:
                 raise NetBoxError(f"interface {end['object_id']} already has a cable")
 
+    def _check_assigned(self, payload: Record) -> None:
+        target = payload.get("assigned_object_id")
+        on_vm = payload.get("assigned_object_type") == "virtualization.vminterface"
+        if on_vm and target not in self.tables["virtualization.interfaces"]:
+            raise NetBoxError(f"VM interface {target} does not exist")
+
+    def _check_primary_ip(self, payload: Record) -> None:
+        """NetBox: a VM's primary IP must be assigned to one of that VM's interfaces."""
+        address = self.tables["ipam.ip-addresses"].get(payload["primary_ip4"]) or {}
+        interface = self.tables["virtualization.interfaces"].get(address.get("assigned_object_id"))
+        if interface is None or interface["virtual_machine"] != payload.get("id"):
+            raise NetBoxError(
+                f"primary_ip4: IP {payload['primary_ip4']} is not assigned to this virtual machine"
+            )
+
     def _clean(self, endpoint: str, payload: Record) -> Record:
         if endpoint == "dcim.cables" and "id" not in payload:
             self._check_cable_ends(payload)
+        if endpoint == "ipam.ip-addresses":
+            self._check_assigned(payload)
+        if endpoint == "virtualization.virtual-machines" and payload.get("primary_ip4"):
+            self._check_primary_ip(payload)
         stored = {k: v for k, v in payload.items() if k not in {"changelog_message", "id"}}
         for name, value in stored.items():
             target = target_of(endpoint, name)
@@ -157,7 +180,7 @@ class FakeNetBox:
             target_endpoint = target_of(endpoint, name)
             if target_endpoint is not None and value is not None:
                 target = self.tables[target_endpoint][value]
-                label = target.get("name") or target.get("model")
+                label = target.get("name") or target.get("model") or target.get("address")
                 out[name] = {"id": value, "name": label, "display": label}
             elif name in CHOICES:
                 # NetBox returns a blank choice (a device with no face) as null.

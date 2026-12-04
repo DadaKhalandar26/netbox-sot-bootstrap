@@ -4,7 +4,7 @@ Load a complete, synthetic global-enterprise NetBox Source of Truth from version
 CSV files. The data is validated before anything touches the API, and every re-run is idempotent.
 
 > **Status: work in progress.** The dataset is complete. The offline validator covers every
-> file (`00_` → `30_`); the loader (`plan` / `apply`) covers `00_` → `22_` so far (see
+> file (`00_` → `30_`); the loader (`plan` / `apply`) covers `00_` → `26_` so far (see
 > [Roadmap](#roadmap)). This is a lab project; nothing here runs in production.
 
 ## The problem
@@ -148,12 +148,13 @@ netbox-sot plan --detailed-exitcode   # exit 0 = NetBox matches data/, 2 = chang
 ```
 
 Both commands run the validator first and stop before any API call if the data has errors.
-The loader currently covers `00_` → `22_`: tenants, site groups, regions, manufacturers,
+The loader currently covers `00_` → `26_`: tenants, site groups, regions, manufacturers,
 device roles, platforms, sites, VLAN groups, locations, rack roles, rack types, racks,
 providers, circuit types, provider accounts, provider networks, circuits, VRFs, IPAM roles,
 VLANs, prefixes, device types with all their component templates (console ports, power
 ports, power outlets, interfaces, module bays), devices, ESXi hosts, power panels, power
-feeds, PDUs, port channels and cables (2,687 rows). Later files are added group by group.
+feeds, PDUs, port channels, cables, cluster types, clusters (with their ESXi hosts), virtual
+machines, their interfaces and IP addresses (2,952 rows). Later files are added group by group.
 
 How it works:
 
@@ -162,7 +163,8 @@ How it works:
   provider networks; provider + circuit ID for circuits; VLAN group + VID for VLANs; VRF +
   network for prefixes; manufacturer + model for device types; device type + name for
   component templates; site + panel + name for power feeds; device + name for interfaces;
-  the two ends, in either order, for cables; the model for rack types. A site
+  the two ends, in either order, for cables; VM + name for VM interfaces; VRF + address
+  without its mask for IP addresses; the model for rack types. A site
   prefix's VLAN is its VID in the site's VLAN group, and its site becomes NetBox's scope
   (`scope_type` / `scope_id`). Missing objects are
   created; objects whose fields differ are updated, sending only the fields that differ;
@@ -178,6 +180,9 @@ How it works:
   shows as an update, which is what `apply` will do.
 - **A cable is its two ends.** The ends are sent only when the cable is created; status, type,
   colour, length and description are kept in step. A cable with other ends is another cable.
+- **Some files only set a field.** `24_` puts existing ESXi hosts into their cluster, and each
+  VM's address becomes its primary IPv4 once it sits on the VM's `eth0` (NetBox's rule). These
+  rows never create anything; a VM with several IPv4 addresses gets no primary, so people choose.
 - **Safe to re-run.** If a request fails, the files before it stay loaded; the next run picks
   up where it stopped. A run right after a successful `apply` reports zero changes.
 - **Traceable.** Every write carries the changelog message `netbox-sot apply` (NetBox 4.4+).
@@ -251,7 +256,8 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] Loader covers circuits and IPAM (`09_` → `15_`)
 - [x] Loader covers device types (all component templates), devices and power (`16_` → `20_`)
 - [x] Loader covers port channels and cables (`21_`, `22_`)
-- [ ] Loader covers `22a_` → `30_` (virtualization, wireless, config contexts, contacts)
+- [x] Loader covers virtualization: clusters, hosts, VMs, VM interfaces and addresses (`22a_` → `26_`)
+- [ ] Loader covers `27_` → `30_` (wireless, config contexts, contacts)
 - [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
 - [ ] CLI complete: `validate` · `plan` · `apply` over every file
 
