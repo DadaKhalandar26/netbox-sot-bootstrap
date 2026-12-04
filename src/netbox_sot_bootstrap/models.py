@@ -88,6 +88,24 @@ RackFace = Literal["front", "rear"]
 RackUnit = Annotated[int, Field(ge=1, le=100)]  # the lowest unit a device occupies
 DeviceHeight = Annotated[float, Field(ge=0, le=100, multiple_of=0.5)]  # 0 = not rack-mounted
 
+# Power feeds. NetBox stores these as small integers; a voltage of 0 is refused, and only a
+# DC feed may have a negative one (checked in validate.py, which knows the supply column).
+PowerFeedStatus = Literal["offline", "active", "planned", "failed"]
+PowerFeedType = Literal["primary", "redundant"]
+PowerSupply = Literal["ac", "dc"]
+PowerPhase = Literal["single-phase", "three-phase"]
+
+
+def _not_zero(value: int) -> int:
+    if value == 0:
+        raise ValueError("must not be 0")
+    return value
+
+
+Voltage = Annotated[int, Field(ge=-32768, le=32767), AfterValidator(_not_zero)]
+Amperage = Annotated[int, Field(ge=1, le=32767)]
+Utilization = Annotated[int, Field(ge=1, le=100)]  # percent of the feed's capacity
+
 
 class Row(BaseModel):
     """Base for every row model: blank cells mean "not set"."""
@@ -277,7 +295,12 @@ class PlatformRow(Row):
     description: Description | None = None
 
 
-class DeviceRow(Row):
+class PduRow(Row):
+    """A 0U PDU on a rack's side rails: it has a rack face but no unit position.
+
+    The other device files extend this with ``position`` (and ``platform``).
+    """
+
     # Cables and port channels point at devices by name, so the dataset requires one.
     name: DeviceName
     role: Name
@@ -287,14 +310,42 @@ class DeviceRow(Row):
     status: DeviceStatus
     location: Name | None = None
     rack: Name | None = None
-    position: RackUnit | None = None
     face: RackFace | None = None
     tenant: Name | None = None
     description: Description | None = None
 
 
+class DeviceRow(PduRow):
+    position: RackUnit | None = None
+
+
 class DeviceWithPlatformRow(DeviceRow):
     platform: Name | None = None
+
+
+class PowerPanelRow(Row):
+    name: Name
+    site: Name
+    location: Name | None = None
+    description: Description | None = None
+
+
+class PowerFeedRow(Row):
+    # NetBox finds a feed's site through its panel; the dataset names the site (and location)
+    # so the panel and rack can be looked up by name, which is unique per site.
+    name: Name
+    site: Name
+    power_panel: Name
+    status: PowerFeedStatus
+    type: PowerFeedType
+    supply: PowerSupply
+    phase: PowerPhase
+    voltage: Voltage
+    amperage: Amperage
+    max_utilization: Utilization
+    location: Name | None = None
+    rack: Name | None = None
+    description: Description | None = None
 
 
 # --- device types: YAML files in the NetBox devicetype-library format -------------------------
