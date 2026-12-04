@@ -30,6 +30,8 @@ FOREIGN_KEYS: dict[str, str] = {
     "device_type": "dcim.device-types",
     "power_panel": "dcim.power-panels",
     "power_port": "dcim.power-port-templates",
+    "device": "dcim.devices",
+    "lag": "dcim.interfaces",
 }
 # fields whose target depends on the endpoint, as in NetBox ("group" of a site vs of a VLAN)
 FOREIGN_KEYS_BY_ENDPOINT: dict[str, dict[str, str]] = {
@@ -41,7 +43,7 @@ FOREIGN_KEYS_BY_ENDPOINT: dict[str, dict[str, str]] = {
 }
 CHOICES = frozenset(
     {"status", "form_factor", "width", "face", "type", "supply", "phase", "feed_leg"}
-    | {"poe_mode", "poe_type", "airflow", "weight_unit"}
+    | {"poe_mode", "poe_type", "airflow", "weight_unit", "length_unit"}
 )
 
 
@@ -74,6 +76,8 @@ class FakeNetBox:
             stored["id"] = self._next_id
             self._next_id += 1
             self.tables[endpoint][stored["id"]] = stored
+            if endpoint == "dcim.devices":
+                self._instantiate_interfaces(stored)
             made.append(self._render(endpoint, stored))
         return made
 
@@ -112,7 +116,30 @@ class FakeNetBox:
         if endpoint == self.fail_on:
             raise NetBoxError(f"could not {method} in {endpoint}: HTTP 400: refused by the fake")
 
+    def _instantiate_interfaces(self, device: Record) -> None:
+        """What NetBox does for a new device: one interface per template of its type."""
+        templates = self.tables["dcim.interface-templates"].values()
+        for template in [t for t in templates if t.get("device_type") == device["device_type"]]:
+            interface = {"device": device["id"], "name": template["name"], "description": ""}
+            interface.update(type=template["type"], id=self._next_id)
+            self._next_id += 1
+            self.tables["dcim.interfaces"][interface["id"]] = interface
+
+    def _check_cable_ends(self, payload: Record) -> None:
+        cabled = {
+            end["object_id"]
+            for cable in self.tables["dcim.cables"].values()
+            for end in cable["a_terminations"] + cable["b_terminations"]
+        }
+        for end in payload.get("a_terminations", []) + payload.get("b_terminations", []):
+            if end["object_id"] not in self.tables["dcim.interfaces"]:
+                raise NetBoxError(f"interface {end['object_id']} does not exist")
+            if end["object_id"] in cabled:
+                raise NetBoxError(f"interface {end['object_id']} already has a cable")
+
     def _clean(self, endpoint: str, payload: Record) -> Record:
+        if endpoint == "dcim.cables" and "id" not in payload:
+            self._check_cable_ends(payload)
         stored = {k: v for k, v in payload.items() if k not in {"changelog_message", "id"}}
         for name, value in stored.items():
             target = target_of(endpoint, name)

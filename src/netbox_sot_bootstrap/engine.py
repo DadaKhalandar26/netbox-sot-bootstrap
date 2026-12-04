@@ -73,9 +73,20 @@ class Spec(Generic[R]):
     # For a row that needs another file to say what it means (a site prefix finds its VLAN in
     # the site's VLAN group): builds ``desired`` from the data folder at the start of a run.
     bind: Callable[[Path], Callable[[R], dict[str, Value]]] | None = None
+    # Fields sent only when the object is created, never compared or updated: a cable's ends,
+    # which are part of its natural key. Values may nest Refs inside lists and dicts.
+    create_only: Callable[[R], dict[str, Any]] | None = None
+    # Objects NetBox creates by itself along with a new one (a device's interfaces, from its
+    # type's templates), so ``plan`` can treat them as existing: ``(kind, key, record)``.
+    # Built from the data folder at the start of a run, like ``bind``.
+    implies: Callable[[Path], Callable[[R], list[tuple[str, Key, Record]]]] | None = None
+    implied_by: Callable[[R], list[tuple[str, Key, Record]]] | None = None  # set by bound()
 
     def bound(self, data_dir: Path) -> Spec[R]:
-        return self if self.bind is None else replace(self, desired=self.bind(data_dir))
+        spec = self if self.bind is None else replace(self, desired=self.bind(data_dir))
+        if self.implies is not None:
+            spec = replace(spec, implied_by=self.implies(data_dir))
+        return spec
 
 
 class Registry:
@@ -91,6 +102,7 @@ class Registry:
         self._ambiguous: dict[str, set[Key]] = {}
         self._pending: dict[str, set[Key]] = defaultdict(set)
         self._keys: dict[str, dict[int, Key]] = {}  # kind -> NetBox ID -> natural key
+        self._implied: dict[str, dict[Key, Record]] = defaultdict(dict)
 
     def _load(self, kind: str) -> dict[Key, Record]:
         if kind not in self._records:
@@ -133,12 +145,19 @@ class Registry:
         record = self.get(ref.kind, ref.key)
         if record is not None:
             return int(record["id"])
-        if ref.key in self._pending[ref.kind]:
+        if ref.key in self._pending[ref.kind] or ref.key in self._implied[ref.kind]:
             return None
         raise LoadError(f"{ref.kind} {str(ref)!r} is not in NetBox and not in data/")
 
     def will_create(self, kind: str, key: Key) -> None:
         self._pending[kind].add(key)
+
+    def will_exist(self, kind: str, key: Key, record: Record) -> None:
+        """NetBox will create this object by itself when the run creates its owner."""
+        self._implied[kind].setdefault(key, record)
+
+    def implied(self, kind: str, key: Key) -> Record | None:
+        return self._implied[kind].get(key)
 
     def store(self, kind: str, record: Record) -> None:
         """Remember an object NetBox just created or updated."""
@@ -220,6 +239,8 @@ def _current(value: Any) -> Any:
 
 def _shown(value: Any) -> str:
     """An API value as a person reads it: names, not IDs."""
+    if isinstance(value, Ref):
+        return str(value)
     if isinstance(value, dict):
         for key in ("display", "name", "value", "id"):
             if value.get(key) not in (None, ""):
@@ -227,22 +248,41 @@ def _shown(value: Any) -> str:
     return "" if value is None else str(value)
 
 
-def _wanted(value: Value, registry: Registry) -> str:
+def _refs(value: Any) -> Iterator[Ref]:
+    """Every Ref inside a value, however deeply nested in lists and dicts."""
+    if isinstance(value, Ref):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _refs(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _refs(item)
+
+
+def _wanted(value: Any, registry: Registry) -> str:
     if isinstance(value, Ref):
         return f"{value} (new)" if registry.resolve(value) is None else str(value)
+    if isinstance(value, list | dict):  # such as a cable's ends: show what they point at
+        return ", ".join(_wanted(ref, registry) for ref in _refs(value))
     return "" if value is None else str(value)
 
 
 def _plan_row(spec: Spec[R], line: int, row: R, registry: Registry) -> Change:
     key = spec.row_key(row)
     desired = spec.desired(row)
-    record = registry.get(spec.kind, key)
+    # An object NetBox will create along with its owner counts as existing: the row updates it.
+    record = registry.get(spec.kind, key) or registry.implied(spec.kind, key)
 
     if record is None:
         registry.will_create(spec.kind, key)
+        if spec.implied_by is not None:
+            for kind, implied_key, implied in spec.implied_by(row):
+                registry.will_exist(kind, implied_key, implied)
+        everything = {**desired, **(spec.create_only(row) if spec.create_only else {})}
         set_fields = tuple(
             FieldChange(name, "", _wanted(value, registry))
-            for name, value in desired.items()
+            for name, value in everything.items()
             if value not in (None, "")
         )
         return Change(Action.CREATE, line, key, row, set_fields)
@@ -250,7 +290,9 @@ def _plan_row(spec: Spec[R], line: int, row: R, registry: Registry) -> Change:
     changed: list[FieldChange] = []
     for name, want in desired.items():
         have = record.get(name)
-        if isinstance(want, Ref):
+        if isinstance(have, Ref):  # an implied record names its owner, which has no ID yet
+            same = have == want
+        elif isinstance(want, Ref):
             target = registry.resolve(want)
             same = target is not None and _current(have) == target
         else:
@@ -301,16 +343,22 @@ def _waves(spec: Spec[Any], creates: list[Change]) -> list[list[Change]]:
     return waves
 
 
-def _payload(values: dict[str, Value], registry: Registry) -> Record:
-    payload: Record = {}
-    for name, value in values.items():
-        if isinstance(value, Ref):
-            target = registry.resolve(value)
-            if target is None:  # cannot happen when files load in order; guard anyway
-                raise LoadError(f"{value.kind} {str(value)!r} has not been created yet")
-            payload[name] = target
-        else:
-            payload[name] = value
+def _resolved(value: Any, registry: Registry) -> Any:
+    """``value`` with every Ref in it, at any depth, replaced by its NetBox ID."""
+    if isinstance(value, Ref):
+        target = registry.resolve(value)
+        if target is None:  # cannot happen when files load in order; guard anyway
+            raise LoadError(f"{value.kind} {str(value)!r} has not been created yet")
+        return target
+    if isinstance(value, list):
+        return [_resolved(item, registry) for item in value]
+    if isinstance(value, dict):
+        return {name: _resolved(item, registry) for name, item in value.items()}
+    return value
+
+
+def _payload(values: dict[str, Any], registry: Registry) -> Record:
+    payload: Record = _resolved(values, registry)
     payload["changelog_message"] = CHANGELOG_MESSAGE
     return payload
 
@@ -319,7 +367,16 @@ def apply_file(api: Api, plan: FilePlan, registry: Registry) -> None:
     spec = plan.spec
     creates = [c for c in plan.changes if c.action is Action.CREATE]
     for wave in _waves(spec, creates):
-        payloads = [_payload(spec.desired(change.row), registry) for change in wave]
+        payloads = [
+            _payload(
+                {
+                    **spec.desired(change.row),
+                    **(spec.create_only(change.row) if spec.create_only else {}),
+                },
+                registry,
+            )
+            for change in wave
+        ]
         for batch in _batches(payloads):
             for record in api.create(spec.endpoint, batch):
                 registry.store(spec.kind, record)
@@ -329,7 +386,11 @@ def apply_file(api: Api, plan: FilePlan, registry: Registry) -> None:
         if change.action is not Action.UPDATE:
             continue
         existing = registry.get(spec.kind, change.key)
-        assert existing is not None  # planned as an update, so NetBox has it
+        if existing is None:  # planned against an object NetBox was to create by itself
+            raise LoadError(
+                f"{spec.kind} {' / '.join(change.key)!r} is not in NetBox; it should have been "
+                "created with its owner (check the device type's templates)"
+            )
         desired = spec.desired(change.row)
         # Only the fields that differ are sent, so NetBox's changelog shows just those.
         payload = _payload({f.name: desired[f.name] for f in change.fields}, registry)

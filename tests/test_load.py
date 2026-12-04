@@ -39,6 +39,17 @@ def rows_in(data_dir: Path) -> dict[str, int]:
     return counts
 
 
+# Rows of 21_portchannel.csv that add a physical port (which NetBox creates from the device
+# type's templates along with the device) to a LAG: updates, not creates.
+LAG_MEMBERS = 48
+
+
+def creates_on_empty_netbox(data_dir: Path) -> dict[str, int]:
+    counts = rows_in(data_dir)
+    counts["21_portchannel.csv"] -= LAG_MEMBERS
+    return counts
+
+
 @pytest.fixture(scope="module")
 def _loaded_once(data_dir: Path) -> FakeNetBox:
     nb = FakeNetBox()
@@ -90,8 +101,11 @@ def test_plan_on_empty_netbox_creates_every_row_and_writes_nothing(data_dir: Pat
     nb = FakeNetBox()
     plan = make_plan(nb, data_dir, SPECS)
 
-    assert {f.label: f.count(Action.CREATE) for f in plan.files} == rows_in(data_dir)
-    assert plan.total(Action.UPDATE) == plan.total(Action.UNCHANGED) == 0
+    assert {f.label: f.count(Action.CREATE) for f in plan.files} == creates_on_empty_netbox(
+        data_dir
+    )
+    assert plan.total(Action.UPDATE) == LAG_MEMBERS
+    assert plan.total(Action.UNCHANGED) == 0
     assert nb.writes == 0
     # Each kind is listed once, however many rows and files point at it.
     listed = [endpoint for method, endpoint, _ in nb.calls if method == "fetch_all"]
@@ -125,7 +139,8 @@ def test_apply_then_plan_again_changes_nothing(data_dir: Path) -> None:
     """The idempotency proof: a second run finds nothing to do and sends nothing."""
     nb = FakeNetBox()
     done = apply_changes(nb, data_dir, SPECS)
-    assert done.total(Action.CREATE) == sum(rows_in(data_dir).values())
+    assert done.total(Action.CREATE) == sum(creates_on_empty_netbox(data_dir).values())
+    assert done.total(Action.UPDATE) == LAG_MEMBERS
 
     writes = nb.writes
     again = make_plan(nb, data_dir, SPECS)
@@ -394,6 +409,103 @@ def test_module_type_templates_are_left_alone(loaded: FakeNetBox, data_dir: Path
     assert loaded.tables["dcim.interface-templates"][extra["id"]] == extra
 
 
+# --- port channels and cables --------------------------------------------------------------------
+
+LEAF = "US-CHI-DC1-LEAF-01"
+CABLES_FILE = "22_cables.csv"
+
+
+def _interface(nb: FakeNetBox, device: str, name: str) -> dict[str, Any]:
+    return nb.find("dcim.interfaces", device=nb.find("dcim.devices", name=device)["id"], name=name)
+
+
+def test_plan_knows_a_new_device_brings_its_template_interfaces(data_dir: Path) -> None:
+    plan = make_plan(FakeNetBox(), data_dir, SPECS)
+    lags = next(f for f in plan.files if f.file == "21_portchannel.csv")
+    member = next(c for c in lags.changes if c.key == (LEAF, "Ethernet1/11"))
+
+    assert member.action is Action.UPDATE  # NetBox creates the port with the device
+    assert [f.name for f in member.fields] == ["lag", "description"]
+    assert member.fields[0].new == f"{LEAF} / Port-channel1 (new)"
+    assert lags.count(Action.CREATE) == len(lags.changes) - LAG_MEMBERS
+
+
+def test_lags_are_created_and_members_join_them(loaded: FakeNetBox) -> None:
+    lag = _interface(loaded, LEAF, "Port-channel1")
+    member = _interface(loaded, LEAF, "Ethernet1/11")
+    assert (lag["type"], lag.get("lag")) == ("lag", None)
+    assert (member["type"], member["lag"]) == ("25gbase-x-sfp28", lag["id"])
+    assert member["description"] == f"Member of Port-channel1 on {LEAF}"
+    # The member was updated in place, not created a second time.
+    same_name = [
+        i for i in loaded.tables["dcim.interfaces"].values() if i["name"] == "Ethernet1/11"
+    ]
+    assert len([i for i in same_name if i["device"] == member["device"]]) == 1
+
+
+def test_cables_connect_the_right_ends(loaded: FakeNetBox) -> None:
+    leaf_port = _interface(loaded, LEAF, "Ethernet1/11")
+    host_port = _interface(loaded, "US-CHI-DC1-ESX-01", "SFP28 1")
+    cable = next(
+        c
+        for c in loaded.tables["dcim.cables"].values()
+        if c["a_terminations"][0]["object_id"] == leaf_port["id"]
+    )
+    assert cable["b_terminations"] == [
+        {"object_type": "dcim.interface", "object_id": host_port["id"]}
+    ]
+    assert (cable["type"], cable["color"], cable["length"], cable["length_unit"]) == (
+        "smf-os2",
+        "4caf50",
+        10.0,
+        "m",
+    )
+    assert len(loaded.tables["dcim.cables"]) == 48
+
+
+def test_a_cable_entered_the_other_way_round_is_adopted(data_dir: Path) -> None:
+    nb = FakeNetBox()
+    apply_changes(nb, data_dir, SPECS)
+    cable = next(iter(nb.tables["dcim.cables"].values()))
+    cable["a_terminations"], cable["b_terminations"] = (
+        cable["b_terminations"],
+        cable["a_terminations"],
+    )
+    assert not make_plan(nb, data_dir, SPECS).has_changes
+
+
+def test_only_a_cables_properties_are_updated(loaded: FakeNetBox, data_dir: Path) -> None:
+    cable = next(iter(loaded.tables["dcim.cables"].values()))
+    ends = (cable["a_terminations"], cable["b_terminations"])
+    cable["color"] = "000000"
+
+    plan = make_plan(loaded, data_dir, SPECS)
+    change = next(c for f in plan.files for c in f.changes if c.action is Action.UPDATE)
+    assert [f.name for f in change.fields] == ["color"]
+
+    apply_changes(loaded, data_dir, SPECS)
+    method, endpoint, payloads = loaded.sent[-1]
+    assert (method, endpoint) == ("update", "dcim.cables")
+    assert set(payloads[0]) == {"id", "color", "changelog_message"}  # ends are never re-sent
+    assert (cable["a_terminations"], cable["b_terminations"]) == ends
+
+
+def test_an_end_already_cabled_elsewhere_is_reported(data_dir: Path) -> None:
+    nb = FakeNetBox()
+    apply_changes(nb, data_dir, SPECS[: [s.file for s in SPECS].index(CABLES_FILE)])
+    leaf_port = _interface(nb, LEAF, "Ethernet1/11")
+    spare = _interface(nb, LEAF, "Ethernet1/40")
+    nb.add(
+        "dcim.cables",
+        status="connected",
+        a_terminations=[{"object_type": "dcim.interface", "object_id": leaf_port["id"]}],
+        b_terminations=[{"object_type": "dcim.interface", "object_id": spare["id"]}],
+    )
+
+    with pytest.raises(LoadError, match=r"22_cables\.csv: .*already has a cable"):
+        apply_changes(nb, data_dir, SPECS)
+
+
 # --- errors --------------------------------------------------------------------------------------
 
 
@@ -488,7 +600,8 @@ def fake_connect(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeNetBox:
 def test_cli_plan(fake_connect: FakeNetBox, data_dir: Path) -> None:
     result = runner.invoke(cli.app, ["plan", "-d", str(data_dir)])
     assert result.exit_code == 0, result.output
-    assert f"Plan: {sum(rows_in(data_dir).values())} to create, 0 to update" in result.output
+    creates = sum(creates_on_empty_netbox(data_dir).values())
+    assert f"Plan: {creates} to create, {LAG_MEMBERS} to update" in result.output
     assert "not loaded yet" in result.output
     assert fake_connect.writes == 0
 

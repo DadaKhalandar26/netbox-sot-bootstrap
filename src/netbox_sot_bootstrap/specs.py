@@ -1,11 +1,14 @@
 """Which data file loads into which NetBox endpoint, and how its columns map to API fields.
 
-``SPECS`` is in load order. It covers ``00_`` → ``15_`` so far (organisation, sites, locations,
-racks, circuits and IPAM); later files are added the same way.
+``SPECS`` is in load order. It covers ``00_`` → ``22_`` so far (organisation, sites, locations,
+racks, circuits, IPAM, device types with their component templates, devices, power, port
+channels and cables); later files are added the same way.
 
-Natural keys follow the validator's uniqueness rules: most objects by name; locations and racks
-by site and name; provider accounts and networks by provider and name; circuits by provider and
-circuit ID; VLANs by group and VID; prefixes by VRF and network; rack types by model.
+Natural keys follow the validator's uniqueness rules: most objects by name; locations, racks and
+power panels by site and name; provider accounts and networks by provider and name; circuits by
+provider and circuit ID; VLANs by group and VID; prefixes by VRF and network; rack types by
+model; device types by manufacturer and model; templates by device type and name; power feeds
+by site, panel and name; interfaces by device and name; cables by their two ends.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from pydantic import BaseModel
 
 from netbox_sot_bootstrap.engine import Key, KeyOf, LoadError, Ref, Spec, Value, read_rows
 from netbox_sot_bootstrap.models import (
+    CableRow,
     CircuitRow,
     CircuitTypeRow,
     ComponentTemplate,
@@ -31,6 +35,7 @@ from netbox_sot_bootstrap.models import (
     ManufacturerRow,
     PduRow,
     PlatformRow,
+    PortChannelRow,
     PowerFeedRow,
     PowerPanelRow,
     PrefixRow,
@@ -51,6 +56,7 @@ from netbox_sot_bootstrap.models import (
 )
 from netbox_sot_bootstrap.netbox import Record
 from netbox_sot_bootstrap.validate import (
+    CABLES,
     CIRCUIT_TYPES,
     CIRCUITS,
     CONTAINER_PREFIXES,
@@ -62,6 +68,7 @@ from netbox_sot_bootstrap.validate import (
     MANUFACTURERS,
     PDUS,
     PLATFORMS,
+    PORT_CHANNELS,
     POWER_FEEDS,
     POWER_PANELS,
     PROVIDER_ACCOUNTS,
@@ -408,6 +415,27 @@ def _device_key(record: Record, _: KeyOf) -> Key:
     return (str(record["name"] or ""),)  # NetBox allows unnamed devices; the dataset does not
 
 
+def _template_interfaces(data_dir: Path) -> Callable[[PduRow], list[tuple[str, Key, Record]]]:
+    """The interfaces NetBox gives a new device: one per interface template of its type."""
+    templates: dict[Key, list[tuple[str, str]]] = {}
+    for data in _yaml_files(data_dir / DEVICE_TYPES):
+        interfaces = [(str(i["name"]), str(i["type"])) for i in data.get("interfaces") or []]
+        templates[(str(data["manufacturer"]), str(data["model"]))] = interfaces
+
+    def implied(row: PduRow) -> list[tuple[str, Key, Record]]:
+        found = templates.get((row.manufacturer, row.device_type), [])
+        return [
+            (
+                "interface",
+                (row.name, name),
+                {"device": Ref("device", (row.name,)), "name": name, "type": {"value": kind}},
+            )
+            for name, kind in found
+        ]
+
+    return implied
+
+
 def _device_spec(file: str, model: type[PduRow]) -> Spec[Any]:
     return Spec(
         file=file,
@@ -417,6 +445,7 @@ def _device_spec(file: str, model: type[PduRow]) -> Spec[Any]:
         row_key=_name_only,
         record_key=_device_key,
         desired=_device,
+        implies=_template_interfaces,
     )
 
 
@@ -449,6 +478,71 @@ def _power_feed(row: PowerFeedRow) -> dict[str, Value]:
 def _power_feed_key(record: Record, key_of: KeyOf) -> Key:
     """(site, panel, feed): feed names are unique per panel, panel names per site."""
     return (*key_of("power-panel", record["power_panel"]["id"]), str(record["name"]))
+
+
+# --- port channels and cables ---------------------------------------------------------------
+
+
+def _interface(row: PortChannelRow) -> dict[str, Value]:
+    """A LAG is created; a member already exists (from its device type) and joins its LAG."""
+    return {
+        "device": Ref("device", (row.device,)),
+        "name": row.name,
+        "type": row.type,
+        "lag": _ref("interface", row.device, row.lag_name),
+        "description": _text(row.description),
+    }
+
+
+def _interface_key(record: Record, _: KeyOf) -> Key:
+    return (str(record["device"]["name"]), str(record["name"]))
+
+
+def _ordered(a: Key, b: Key) -> Key:
+    """A cable's two ends in a fixed order, so A-B and B-A are the same cable."""
+    return a + b if a <= b else b + a
+
+
+def _cable_row_key(row: CableRow) -> Key:
+    return _ordered((row.side_a_device, row.side_a_name), (row.side_b_device, row.side_b_name))
+
+
+def _cable_end(terminations: list[Record] | None, key_of: KeyOf) -> Key:
+    parts: list[str] = []
+    for end in terminations or []:
+        if end.get("object_type") == "dcim.interface":
+            parts.extend(key_of("interface", end["object_id"]))
+        else:  # a front port, circuit termination ...: never one of the dataset's ends
+            parts.extend((str(end.get("object_type")), str(end.get("object_id"))))
+    return tuple(parts)
+
+
+def _cable_key(record: Record, key_of: KeyOf) -> Key:
+    a = _cable_end(record.get("a_terminations"), key_of)
+    return _ordered(a, _cable_end(record.get("b_terminations"), key_of))
+
+
+def _cable(row: CableRow) -> dict[str, Value]:
+    return {
+        "status": row.status,
+        "type": _text(row.type),
+        "color": _text(row.color),
+        "length": None if row.length is None else float(row.length),
+        "length_unit": row.length_unit,
+        "description": _text(row.description),
+    }
+
+
+def _cable_ends(row: CableRow) -> dict[str, Any]:
+    # The ends are the cable's natural key: a cable with other ends is another cable.
+    def end(device: str, name: str) -> list[dict[str, Any]]:
+        interface = Ref("interface", (device, name))
+        return [{"object_type": "dcim.interface", "object_id": interface}]
+
+    return {
+        "a_terminations": end(row.side_a_device, row.side_a_name),
+        "b_terminations": end(row.side_b_device, row.side_b_name),
+    }
 
 
 SPECS: tuple[Spec[Any], ...] = (
@@ -693,4 +787,23 @@ SPECS: tuple[Spec[Any], ...] = (
         desired=_power_feed,
     ),
     _device_spec(PDUS, PduRow),
+    Spec(
+        file=PORT_CHANNELS,
+        model=PortChannelRow,
+        kind="interface",
+        endpoint="dcim.interfaces",
+        row_key=lambda row: (row.device, row.name),
+        record_key=_interface_key,
+        desired=_interface,
+    ),
+    Spec(
+        file=CABLES,
+        model=CableRow,
+        kind="cable",
+        endpoint="dcim.cables",
+        row_key=_cable_row_key,
+        record_key=_cable_key,
+        desired=_cable,
+        create_only=_cable_ends,
+    ),
 )
