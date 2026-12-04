@@ -343,18 +343,12 @@ echo "Files ready for import (in order):"
 ls -1 regions_new.csv manufacturers_new.csv device_roles_new.csv device_platforms_new.csv
 ```
 
-### Step 3: Update scope_id References
+### Step 3: Site scope (no IDs needed)
 
-The `prefix_scoped_new.csv` and `prefixes_with_vlan_new.csv` files have blank `scope_id` values. After importing sites, update these fields with site IDs:
-
-```bash
-# Query site IDs from NetBox
-curl -H "Authorization: Token $NETBOX_TOKEN" \
-  "$NETBOX_URL/api/dcim/sites/" | jq '.results[] | {name, id}'
-
-# Update scope_id in CSV files (manual or scripted)
-# scope_id should match the site's NetBox ID
-```
+Earlier versions left `scope_id` blank in the prefix files and asked for NetBox site IDs to be
+filled in after the sites were imported. The files now name the site instead: `site` in
+`06_vlan_groups.csv` and `15_prefixes_with_vlan.csv`. A prefix's `vlan` is a VID in that site's
+VLAN group. The loader turns names into IDs, so the data never holds database IDs.
 
 ### Step 4: Configure Environment
 
@@ -456,7 +450,7 @@ python scripts/validate_inventory.py \
 
 ## Notes & Caveats
 
-- **Scope IDs:** The `scope_id` field in prefix files is intentionally blank. Populate with actual site IDs after site import.
+- **Site scope:** VLAN groups and site prefixes name their site in a `site` column; there are no `scope_id` values to fill in.
 - **VLAN Groups:** VLANs are scoped per site (e.g., `US-CHI-DC1-VLANS`). Standard VID ranges (10, 100, 110, etc.) repeat safely across groups.
 - **Tenant Assignment:** All inventory defaults to `IT Operations` tenant. Update as needed based on your tenancy model.
 - **Custom Fields:** Ensure NetBox custom field definitions exist before importing objects that reference them.
@@ -483,6 +477,6 @@ For additional resources:
 
 ---
 
-**Author:** Network Automation Team  
-**Status:** Lab dataset, work in progress  
+**Author:** Network Automation Team
+**Status:** Lab dataset, work in progress
 **Last Updated:** 2024

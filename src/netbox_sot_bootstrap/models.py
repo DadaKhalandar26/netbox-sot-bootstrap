@@ -7,9 +7,17 @@ exist?", live in :mod:`netbox_sot_bootstrap.validate`.
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+)
 
 SLUG_PATTERN = r"^[-a-z0-9_]+$"
 COLOR_PATTERN = r"^[0-9a-f]{6}$"  # NetBox stores colours as 6 lowercase hex digits, no '#'
@@ -43,6 +51,33 @@ CircuitStatus = Literal[
     "planned", "provisioning", "active", "offline", "deprovisioning", "decommissioned"
 ]
 CommitRate = Annotated[int, Field(ge=1, le=2_147_483_647)]  # kbps; NetBox stores a 32-bit int
+
+# IPAM. VLAN names are shorter than other names in NetBox.
+VlanName = Annotated[str, StringConstraints(min_length=1, max_length=64)]
+VlanId = Annotated[int, Field(ge=1, le=4094)]
+VlanStatus = Literal["active", "reserved", "deprecated"]
+PrefixStatus = Literal["container", "active", "reserved", "deprecated"]
+RouteDistinguisher = Annotated[str, StringConstraints(min_length=1, max_length=21)]
+Weight = Annotated[int, Field(ge=0, le=32767)]
+
+
+def _check_network(value: str) -> str:
+    """A network in CIDR form with no host bits set, such as ``10.1.1.0/24``."""
+    if "/" not in value:
+        # ipaddress would quietly read "10.1.1.0" as a /32.
+        raise ValueError("needs a prefix length, such as 10.1.1.0/24")
+    try:
+        ipaddress.ip_network(value)
+    except ValueError:
+        try:
+            network = ipaddress.ip_network(value, strict=False)
+        except ValueError:
+            raise ValueError("is not an IP network such as 10.1.1.0/24") from None
+        raise ValueError(f"has host bits set; the network is {network}") from None
+    return value
+
+
+Network = Annotated[str, AfterValidator(_check_network)]
 
 
 class Row(BaseModel):
@@ -175,3 +210,45 @@ class CircuitRow(Row):
     status: CircuitStatus
     provider_account: Name | None = None
     commit_rate: CommitRate | None = None
+
+
+class VrfRow(Row):
+    name: Name
+    rd: RouteDistinguisher | None = None  # route distinguisher, such as 65000:1
+    description: Description | None = None
+
+
+class IpamRoleRow(Row):
+    # One NetBox object ("Prefix & VLAN role") serves both VLANs and prefixes.
+    name: Name
+    slug: Slug
+    weight: Weight
+    description: Description | None = None
+
+
+class VlanGroupRow(Row):
+    name: Name
+    slug: Slug
+    site: Name | None = None  # the group's scope; a site's VLANs are found through it
+    description: Description | None = None
+
+
+class VlanRow(Row):
+    name: VlanName
+    vid: VlanId
+    status: VlanStatus
+    group: Name | None = None
+    role: Name | None = None
+    description: Description | None = None
+
+
+class PrefixRow(Row):
+    prefix: Network
+    status: PrefixStatus
+    vrf: Name | None = None  # blank means the global table
+    description: Description | None = None
+
+
+class SitePrefixRow(PrefixRow):
+    site: Name | None = None
+    vlan: VlanId | None = None  # a VID in the site's VLAN group, not a VLAN name

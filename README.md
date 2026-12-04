@@ -4,7 +4,7 @@ Load a complete, synthetic global-enterprise NetBox Source of Truth from version
 CSV files. The data is validated before anything touches the API, and every re-run is idempotent.
 
 > **Status: work in progress.** The dataset is complete. The offline validator covers every
-> file up to and including circuits (`00_` → `12_`); the remaining files and the loader are next
+> file up to and including VLANs and prefixes (`00_` → `15_`); the remaining files and the loader are next
 > (see [Roadmap](#roadmap)). This is a lab project;
 > nothing here runs in production.
 
@@ -44,7 +44,9 @@ A fictional enterprise, sized to behave like a real one.
 | Devices (network) + ESXi hosts | 351 + 18 | `16_…`, `17_…` |
 | Providers / circuit types / accounts / provider networks | 24 / 3 / 24 / 17 | `09_…`, `09a_…`, `10_…`, `11_…` |
 | Circuits | 73 | `12_circuits.csv` |
-| VLANs / prefixes | 362 / 386 | `13_…`, `14_…`, `15_…` |
+| VLAN groups / VLANs (one group per site) | 59 / 362 | `06_vlan_groups.csv`, `13_vlans.csv` |
+| VRFs / prefix & VLAN roles | 2 / 6 | `12a_vrfs.csv`, `12b_ipam_roles.csv` |
+| Prefixes: regional containers / site prefixes | 24 / 362 | `14_…`, `15_…` |
 | Cables / LAG members | 48 / 72 | `22_…`, `21_…` |
 | Virtual machines | 60 | `25_virtual_machines.csv` |
 | Wireless LANs | 159 | `28_wireless_lans.csv` |
@@ -54,9 +56,12 @@ The `NN_` prefix *is* the load order: each file only references objects from low
 A letter after the number (`07a_`, `07b_`) slots a file in between two numbers without
 renumbering the rest; sorted by name, `07_` < `07a_` < `07b_` < `08_`.
 
-**Known gap:** the files from `13_` onward still reference objects that `data/` does not
-define yet, such as VRFs, contacts and contact roles. Circuits have no terminations yet, so
-they are not tied to a site.
+**Known gap:** the files from `16_` onward still reference objects that `data/` does not
+define yet, such as contacts and contact roles. Circuits have no terminations yet, so they are
+not tied to a site.
+
+Prefixes name their **site** and VLAN **VID**; the VLAN is that VID in the site's VLAN group.
+No file holds a NetBox database ID.
 Partial definitions live in `legacy/static_inventory/`. The validator covers files one at a
 time, and each new file brings its missing definitions with it.
 
@@ -74,7 +79,9 @@ means errors, `0` means clean (warnings allowed), `2` means the folder does not 
 
 What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `02_manufacturers`,
 `05_sites`, `07_locations`, `07a_rack_roles`, `07b_rack_types`, `08_racks`, `09_providers`,
-`09a_circuit_types`, `10_provider_accounts`, `11_provider_networks`, `12_circuits`):
+`09a_circuit_types`, `10_provider_accounts`, `11_provider_networks`, `12_circuits`,
+`06_vlan_groups`, `12a_vrfs`, `12b_ipam_roles`, `13_vlans`, `14_prefix_scoped`,
+`15_prefixes_with_vlan`):
 
 | Check | Example error |
 |---|---|
@@ -89,6 +96,9 @@ What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `02_manufact
 | A rack type's manufacturer exists; a rack's role, rack type and tenant exist | `rack type is not defined in 07b_rack_types.csv` |
 | Accounts and provider networks: provider exists; names (and account numbers) unique **per provider** | `duplicate account number for this provider…` |
 | A circuit's provider and type exist; its account belongs to the **same** provider; circuit IDs unique per provider; `commit_rate` whole kbps | `provider account belongs to 'Orange', not 'NTT'…` |
+| VLANs: VID 1–4094, unique per group; group and role exist; one VLAN group per site | `duplicate VID in this VLAN group…` |
+| Prefixes: a real network (no host bits), unique per VRF, no overlaps; VRF exists | `has host bits set; the network is 10.0.9.0/24` |
+| A site prefix sits inside a **container** of the same VRF, and its VLAN is in **its site's** VLAN group | `VLAN 110 is not defined in 'BO1-VLANS', the VLAN group of site …` |
 | Only one tenants / site groups file | `more than one tenant file; keep only one` |
 
 Design choices:
@@ -155,7 +165,8 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] First files self-contained (regions tree, tenants, site groups); CI fails on bad data
 - [x] Validator covers racks: rack roles and rack types defined, Panduit added to manufacturers
 - [x] Validator covers circuits: circuit types defined; 4 providers and their accounts added
-- [ ] Extend the validator to the remaining files (`13_` → `30_`), defining what each one references
+- [x] Validator covers VLANs and prefixes: VRFs and roles defined; prefixes name their site
+- [ ] Extend the validator to the remaining files (`16_` → `30_`), defining what each one references
 - [ ] Idempotent loader: ensure/upsert, dry-run (`plan`) mode, per-file change summary
 - [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
 - [ ] CLI: `validate` · `plan` · `apply`
