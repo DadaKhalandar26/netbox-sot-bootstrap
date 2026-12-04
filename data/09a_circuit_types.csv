@@ -1,0 +1,4 @@
+name,slug,description
+Direct Internet Access,dia,Dedicated internet access over fibre
+MPLS,mpls,Private MPLS WAN
+Cloud Connect,cloud-connect,Private connection to a cloud provider (AWS / Azure)

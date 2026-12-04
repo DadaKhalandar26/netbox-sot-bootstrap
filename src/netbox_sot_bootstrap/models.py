@@ -38,6 +38,12 @@ RackFormFactor = Literal[
 RackWidth = Literal[10, 19, 21, 23]  # inches
 RackHeight = Annotated[int, Field(ge=1, le=100)]  # rack units; NetBox's maximum is 100
 
+# Circuits have their own status list in NetBox too.
+CircuitStatus = Literal[
+    "planned", "provisioning", "active", "offline", "deprovisioning", "decommissioned"
+]
+CommitRate = Annotated[int, Field(ge=1, le=2_147_483_647)]  # kbps; NetBox stores a 32-bit int
+
 
 class Row(BaseModel):
     """Base for every row model: blank cells mean "not set"."""
@@ -133,3 +139,39 @@ class RackRow(Row):
     tenant: Name | None = None
     role: Name | None = None
     rack_type: Name | None = None
+
+
+class ProviderRow(Row):
+    name: Name
+    slug: Slug
+    description: Description | None = None
+
+
+class CircuitTypeRow(Row):
+    name: Name
+    slug: Slug
+    description: Description | None = None
+
+
+class ProviderAccountRow(Row):
+    # NetBox lets an account have no name, but circuits point at accounts by name, so the
+    # dataset requires one.
+    name: Name
+    account: Name
+    provider: Name
+    description: Description | None = None
+
+
+class ProviderNetworkRow(Row):
+    name: Name
+    provider: Name
+    description: Description | None = None
+
+
+class CircuitRow(Row):
+    cid: Name  # the circuit ID, as the provider knows it
+    provider: Name
+    type: Name
+    status: CircuitStatus
+    provider_account: Name | None = None
+    commit_rate: CommitRate | None = None

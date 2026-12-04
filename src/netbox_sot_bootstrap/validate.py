@@ -6,7 +6,8 @@ reference points at an object the dataset defines. It collects every problem and
 all together, so one run shows everything that needs fixing.
 
 Covered so far: tenants, site groups, regions, manufacturers, sites, locations, rack roles,
-rack types and racks. More files are added one at a time.
+rack types, racks, providers, circuit types, provider accounts, provider networks and
+circuits. More files are added one at a time.
 """
 
 from __future__ import annotations
@@ -23,8 +24,13 @@ from pydantic_core import ErrorDetails
 
 from netbox_sot_bootstrap.models import (
     COLOR_PATTERN,
+    CircuitRow,
+    CircuitTypeRow,
     LocationRow,
     ManufacturerRow,
+    ProviderAccountRow,
+    ProviderNetworkRow,
+    ProviderRow,
     RackRoleRow,
     RackRow,
     RackTypeRow,
@@ -41,6 +47,11 @@ LOCATIONS = "07_locations.csv"
 RACK_ROLES = "07a_rack_roles.csv"
 RACK_TYPES = "07b_rack_types.csv"
 RACKS = "08_racks.csv"
+PROVIDERS = "09_providers.csv"
+CIRCUIT_TYPES = "09a_circuit_types.csv"
+PROVIDER_ACCOUNTS = "10_provider_accounts.csv"
+PROVIDER_NETWORKS = "11_provider_networks.csv"
+CIRCUITS = "12_circuits.csv"
 
 
 class Severity(StrEnum):
@@ -262,8 +273,8 @@ def check_tree(table: Table, report: Report, what: str) -> set[str]:
     """Names and slugs are unique, and an optional ``parent`` is defined above its children.
 
     Used for regions and site groups (which nest inside their own file) and for tenants,
-    manufacturers and rack roles (which have no parent column, so only the uniqueness checks
-    apply).
+    manufacturers, rack roles, providers and circuit types (which have no parent column, so
+    only the uniqueness checks apply).
     """
     every_name = {row["name"] for _, row in table.rows if row["name"]}
     names, slugs = FirstSeen(), FirstSeen()
@@ -415,6 +426,87 @@ def check_racks(
         _check_ref(report, table, line, "rack_type", row["rack_type"], rack_types, message)
 
 
+def check_provider_accounts(
+    table: Table, report: Report, providers: set[str] | None
+) -> set[tuple[str, str]]:
+    """Each account's provider exists; names and account numbers are unique per provider.
+
+    Returns every ``(provider, account name)`` pair, which is how circuits point at an account.
+    """
+    names, numbers = FirstSeen(), FirstSeen()
+
+    for line, row in table.rows:
+        provider, name, number = row["provider"], row["name"], row["account"]
+        message = f"provider is not defined in {PROVIDERS}"
+        _check_ref(report, table, line, "provider", provider, providers, message)
+        if provider and name:
+            what = "provider account name for this provider"
+            _claim_unique(report, table, line, names, (provider, name), "name", what)
+        if provider and number:
+            what = "account number for this provider"
+            _claim_unique(report, table, line, numbers, (provider, number), "account", what)
+
+    return {(row["provider"], row["name"]) for _, row in table.rows if row["name"]}
+
+
+def check_provider_networks(table: Table, report: Report, providers: set[str] | None) -> None:
+    """Each network's provider exists; names are unique per provider."""
+    names = FirstSeen()
+
+    for line, row in table.rows:
+        provider, name = row["provider"], row["name"]
+        message = f"provider is not defined in {PROVIDERS}"
+        _check_ref(report, table, line, "provider", provider, providers, message)
+        if provider and name:
+            what = "provider network name for this provider"
+            _claim_unique(report, table, line, names, (provider, name), "name", what)
+
+
+def check_circuits(
+    table: Table,
+    report: Report,
+    providers: set[str] | None,
+    circuit_types: set[str] | None,
+    accounts: set[tuple[str, str]] | None,
+) -> None:
+    """A circuit's provider and type exist, and its account belongs to the same provider.
+
+    Circuit IDs are unique per provider, as in NetBox.
+    """
+    account_owners: dict[str, list[str]] = {}
+    for owner, name in sorted(accounts or ()):
+        account_owners.setdefault(name, []).append(owner)
+    cids = FirstSeen()
+
+    for line, row in table.rows:
+        provider, cid, account = row["provider"], row["cid"], row["provider_account"]
+        provider_known = providers is None or provider in providers
+        message = f"provider is not defined in {PROVIDERS}"
+        _check_ref(report, table, line, "provider", provider, providers, message)
+        message = f"circuit type is not defined in {CIRCUIT_TYPES}"
+        _check_ref(report, table, line, "type", row["type"], circuit_types, message)
+
+        # If the provider itself is unknown, the provider error above already explains the row.
+        if (
+            account
+            and provider_known
+            and accounts is not None
+            and (provider, account) not in accounts
+        ):
+            if owners := account_owners.get(account):
+                message = (
+                    f"provider account belongs to {', '.join(map(repr, owners))}, "
+                    f"not {provider!r}; it must be the circuit's provider"
+                )
+            else:
+                message = f"provider account is not defined in {PROVIDER_ACCOUNTS}"
+            report.error(table.name, line, "provider_account", account, message)
+
+        if provider and cid:
+            what = "circuit ID for this provider"
+            _claim_unique(report, table, line, cids, (provider, cid), "cid", what)
+
+
 def validate_dataset(data_dir: Path) -> Report:
     """Check ``data_dir`` and return every problem found. Never raises on bad data."""
     report = Report()
@@ -429,6 +521,9 @@ def validate_dataset(data_dir: Path) -> Report:
     location_keys: set[tuple[str, str]] | None = None
     rack_role_names: set[str] | None = None
     rack_type_models: set[str] | None = None
+    provider_names: set[str] | None = None
+    circuit_type_names: set[str] | None = None
+    account_keys: set[tuple[str, str]] | None = None
 
     if regions := load(data_dir / REGIONS, RegionRow, report):
         region_names = check_tree(regions, report, "region")
@@ -446,6 +541,16 @@ def validate_dataset(data_dir: Path) -> Report:
         check_racks(
             racks, report, site_names, location_keys, tenants, rack_role_names, rack_type_models
         )
+    if providers := load(data_dir / PROVIDERS, ProviderRow, report):
+        provider_names = check_tree(providers, report, "provider")
+    if circuit_types := load(data_dir / CIRCUIT_TYPES, CircuitTypeRow, report):
+        circuit_type_names = check_tree(circuit_types, report, "circuit type")
+    if accounts := load(data_dir / PROVIDER_ACCOUNTS, ProviderAccountRow, report):
+        account_keys = check_provider_accounts(accounts, report, provider_names)
+    if networks := load(data_dir / PROVIDER_NETWORKS, ProviderNetworkRow, report):
+        check_provider_networks(networks, report, provider_names)
+    if circuits := load(data_dir / CIRCUITS, CircuitRow, report):
+        check_circuits(circuits, report, provider_names, circuit_type_names, account_keys)
 
     site_groups.report_unchecked(report)
     tenants.report_unchecked(report)

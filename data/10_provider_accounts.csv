@@ -19,3 +19,7 @@ KT-KR-ENT,KR-ENT-1104,KT,KT Korea Enterprise Services
 SPARK-NZ-ENT,NZ-ENT-1301,Spark NZ,Spark New Zealand Enterprise
 ZAYO-GLOBAL-WAN,GL-WAN-0001,Zayo,Zayo Global WAN Backbone
 TATA-IN-MPLS,IN-MPLS-0002,TATA Communications,TATA Comms India and Global MPLS
+ATT-US-CORP,US-CORP-1001,AT&T,AT&T US Corporate Account
+LUMEN-AWS-CC,US-CC-1002,Lumen,Lumen US MPLS and AWS Cloud Connect Account
+SINGTEL-SG-DC,SG-DC-9101,Singtel,Singtel Singapore Data Center Account
+AIR-IND-ENT,IN-ENT-1201,Airtel,Airtel India Enterprise Services
