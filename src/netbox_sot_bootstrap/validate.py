@@ -8,8 +8,8 @@ all together, so one run shows everything that needs fixing.
 Covered so far: tenants, site groups, regions, manufacturers, sites, locations, rack roles,
 rack types, racks, providers, circuit types, provider accounts, provider networks, circuits,
 VRFs, IPAM roles, VLAN groups, VLANs, prefixes, device roles, platforms, device types (YAML),
-devices, power panels, power feeds, PDUs, port channels and cables. More files are added one
-at a time.
+devices, power panels, power feeds, PDUs, port channels, cables, cluster types, clusters,
+cluster hosts, virtual machines and VM addresses. More files are added one at a time.
 """
 
 from __future__ import annotations
@@ -36,6 +36,9 @@ from netbox_sot_bootstrap.models import (
     CableRow,
     CircuitRow,
     CircuitTypeRow,
+    ClusterHostRow,
+    ClusterRow,
+    ClusterTypeRow,
     DeviceRoleRow,
     DeviceRow,
     DeviceTypeFile,
@@ -60,8 +63,10 @@ from netbox_sot_bootstrap.models import (
     SitePrefixRow,
     SiteRow,
     TenantRow,
+    VirtualMachineRow,
     VlanGroupRow,
     VlanRow,
+    VmAddressRow,
     VrfRow,
 )
 
@@ -93,6 +98,11 @@ POWER_FEEDS = "19_power_feeds.csv"
 PDUS = "20_pdus.csv"
 PORT_CHANNELS = "21_portchannel.csv"
 CABLES = "22_cables.csv"
+CLUSTER_TYPES = "22a_cluster_types.csv"
+CLUSTERS = "23_clusters.csv"
+CLUSTER_HOSTS = "24_device_mapping.csv"
+VIRTUAL_MACHINES = "25_virtual_machines.csv"
+VM_ADDRESSES = "26_vm_ip_assignment.csv"
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -736,9 +746,11 @@ def check_site_prefixes(
     groups: dict[str, str | None] | None,
     vlans: dict[str, set[int]] | None,
     containers: dict[str, list[Network]] | None,
-) -> None:
+) -> list[tuple[str, str, Network]]:
     """A site prefix's site exists, its VLAN is in that site's VLAN group, it sits inside a
     container prefix of the same VRF, and it overlaps no other site prefix in that VRF.
+
+    Returns ``(vrf, site, network)`` for every valid prefix: IP addresses must sit in one.
     """
     site_group: dict[str, str] = {}
     for group, group_site in (groups or {}).items():
@@ -776,6 +788,7 @@ def check_site_prefixes(
                 report.error(table.name, line, "prefix", row["prefix"], message)
 
     _report_overlaps(table, report, parsed)
+    return [(row["vrf"], row["site"], network) for _, row, network in parsed]
 
 
 # --- devices ---------------------------------------------------------------------------------
@@ -901,6 +914,7 @@ class DeviceContext:
     # Every device by name, with its type (None when the type is unknown): what interfaces
     # and cables are checked against.
     types: dict[str, DeviceTypeInfo | None] = field(default_factory=dict)
+    device_sites: dict[str, str] = field(default_factory=dict)  # for cluster membership
 
 
 def _check_rack(
@@ -1018,6 +1032,7 @@ def check_devices(table: Table, report: Report, ctx: DeviceContext) -> None:
 
         if name:
             ctx.types.setdefault(name, device_type)
+            ctx.device_sites.setdefault(name, site)
             first = ctx.names.setdefault(name, (table.name, line))
             if first != (table.name, line):
                 where = f"line {first[1]}" if first[0] == table.name else f"{first[0]}:{first[1]}"
@@ -1232,6 +1247,162 @@ def check_cables(
             report.error(table.name, line, "length_unit", "", "a cable length needs a unit")
 
 
+# --- virtualization --------------------------------------------------------------------------
+
+
+def check_clusters(
+    table: Table, report: Report, cluster_types: set[str] | None, sites: set[str] | None
+) -> dict[str, str]:
+    """A cluster's type and site exist; names are unique, as hosts and VMs name their cluster.
+
+    Returns ``{cluster: site}`` (``""`` when the cluster has no site).
+    """
+    names = FirstSeen()
+
+    for line, row in table.rows:
+        message = f"cluster type is not defined in {CLUSTER_TYPES}"
+        _check_ref(report, table, line, "type", row["type"], cluster_types, message)
+        _check_ref(
+            report, table, line, "site", row["site"], sites, f"site is not defined in {SITES}"
+        )
+        if row["name"]:
+            _claim_unique(report, table, line, names, (row["name"],), "name", "cluster name")
+
+    return {row["name"]: row["site"] for _, row in table.rows if row["name"]}
+
+
+def _check_cluster_site(
+    report: Report,
+    table: Table,
+    line: int,
+    column: str,
+    value: str,
+    site: str,
+    cluster: str,
+    clusters: dict[str, str],
+) -> None:
+    """``site`` is the cluster's site, when the cluster has one (NetBox's rule)."""
+    cluster_site = clusters.get(cluster)
+    if cluster_site and site and site != cluster_site:
+        message = f"is at site {site!r}, but cluster {cluster!r} is at site {cluster_site!r}"
+        report.error(table.name, line, column, value, message)
+
+
+def check_cluster_hosts(
+    table: Table,
+    report: Report,
+    devices: dict[str, str] | None,
+    clusters: dict[str, str] | None,
+) -> None:
+    """Each host is a defined device at its cluster's site; a device joins one cluster only.
+
+    ``devices`` maps every device name to its site.
+    """
+    hosts = FirstSeen()
+
+    for line, row in table.rows:
+        device, cluster = row["device_name"], row["cluster_name"]
+        device_known = devices is None or device in devices
+        if not device_known:
+            message = f"device is not defined in {DEVICE_FILES}"
+            report.error(table.name, line, "device_name", device, message)
+        message = f"cluster is not defined in {CLUSTERS}"
+        _check_ref(report, table, line, "cluster_name", cluster, clusters, message)
+        if devices is not None and device_known and clusters is not None:
+            site = devices.get(device, "")
+            _check_cluster_site(report, table, line, "device_name", device, site, cluster, clusters)
+        if device:
+            first = hosts.claim((device,), line)
+            if first is not None:
+                message = f"a device joins one cluster only; it is already mapped on line {first}"
+                report.error(table.name, line, "device_name", device, message)
+
+
+def check_virtual_machines(
+    table: Table,
+    report: Report,
+    sites: set[str] | None,
+    clusters: dict[str, str] | None,
+    platforms: dict[str, str] | None,
+    tenants: Lookup,
+) -> dict[str, str]:
+    """A VM's site, cluster, platform and tenant exist, and the VM is at its cluster's site.
+
+    VM names are unique: IP addresses point at VMs by name. Returns ``{VM name: site}``.
+    """
+    names = FirstSeen()
+
+    for line, row in table.rows:
+        name, site, cluster = row["name"], row["site"], row["cluster"]
+        _check_ref(report, table, line, "site", site, sites, f"site is not defined in {SITES}")
+        message = f"cluster is not defined in {CLUSTERS}"
+        _check_ref(report, table, line, "cluster", cluster, clusters, message)
+        message = f"platform is not defined in {PLATFORMS}"
+        _check_ref(report, table, line, "platform", row["platform"], platforms, message)
+        tenants.check(report, table.name, line, "tenant", row["tenant"])
+        if clusters is not None and (sites is None or site in sites):
+            _check_cluster_site(report, table, line, "site", site, site, cluster, clusters)
+        if name:
+            _claim_unique(report, table, line, names, (name,), "name", "virtual machine name")
+
+    return {row["name"]: row["site"] for _, row in table.rows if row["name"]}
+
+
+def check_vm_addresses(
+    table: Table,
+    report: Report,
+    vms: dict[str, str] | None,
+    vrfs: set[str] | None,
+    prefixes: list[tuple[str, str, Network]] | None,
+    tenants: Lookup,
+) -> None:
+    """Each address is on a defined VM, unique in its VRF, and sits in a prefix of the VM's
+    site in that VRF, with the prefix's length. IPv4 network and broadcast addresses cannot
+    be assigned to an interface (NetBox's rule).
+    """
+    seen = FirstSeen()
+
+    for line, row in table.rows:
+        vm, vrf, text = row["vm_name"], row["vrf"], row["address"]
+        message = f"virtual machine is not defined in {VIRTUAL_MACHINES}"
+        _check_ref(report, table, line, "vm_name", vm, vms, message)
+        _check_ref(report, table, line, "vrf", vrf, vrfs, f"VRF is not defined in {VRFS}")
+        tenants.check(report, table.name, line, "tenant", row["tenant"])
+        if "/" not in text:
+            continue  # the row schema reports it
+        try:
+            address = ipaddress.ip_interface(text)
+        except ValueError:
+            continue
+
+        network = address.network
+        if address.version == 4 and network.prefixlen < 31:
+            if address.ip == network.network_address:
+                message = f"is the network address of {network}; it cannot be assigned"
+                report.error(table.name, line, "address", text, message)
+                continue
+            if address.ip == network.broadcast_address:
+                message = f"is the broadcast address of {network}; it cannot be assigned"
+                report.error(table.name, line, "address", text, message)
+                continue
+
+        what = "IP address in this VRF"
+        _claim_unique(report, table, line, seen, (vrf, str(address.ip)), "address", what)
+
+        # If the VM or VRF is unknown, the errors above already explain the row.
+        site = (vms or {}).get(vm)
+        if prefixes is None or site is None or (vrfs is not None and vrf and vrf not in vrfs):
+            continue
+        holders = [n for v, s, n in prefixes if v == vrf and s == site and address.ip in n]
+        where = f"VRF {vrf!r}" if vrf else "the global table"
+        if not holders:
+            message = f"not inside any prefix of site {site!r} in {where} in {SITE_PREFIXES}"
+            report.error(table.name, line, "address", text, message)
+        elif (best := max(holders, key=lambda n: n.prefixlen)) != network:
+            message = f"sits in {best}, so it needs /{best.prefixlen}"
+            report.error(table.name, line, "address", text, message)
+
+
 def validate_dataset(data_dir: Path) -> Report:
     """Check ``data_dir`` and return every problem found. Never raises on bad data."""
     report = Report()
@@ -1299,8 +1470,9 @@ def validate_dataset(data_dir: Path) -> Report:
         vlan_ids = check_vlans(vlans, report, vlan_groups, ipam_role_names)
     if supernets := load(data_dir / CONTAINER_PREFIXES, PrefixRow, report):
         containers = check_container_prefixes(supernets, report, vrf_names)
+    site_prefixes: list[tuple[str, str, Network]] | None = None
     if prefixes := load(data_dir / SITE_PREFIXES, SitePrefixRow, report):
-        check_site_prefixes(
+        site_prefixes = check_site_prefixes(
             prefixes, report, vrf_names, site_names, vlan_groups, vlan_ids, containers
         )
 
@@ -1341,6 +1513,23 @@ def validate_dataset(data_dir: Path) -> Report:
         lags = check_port_channels(port_channels, report, device_index)
     if cables := load(data_dir / CABLES, CableRow, report):
         check_cables(cables, report, device_index, lags)
+
+    cluster_type_names: set[str] | None = None
+    cluster_sites: dict[str, str] | None = None
+    vm_sites: dict[str, str] | None = None
+    if cluster_types := load(data_dir / CLUSTER_TYPES, ClusterTypeRow, report):
+        cluster_type_names = check_tree(cluster_types, report, "cluster type")
+    if clusters := load(data_dir / CLUSTERS, ClusterRow, report):
+        cluster_sites = check_clusters(clusters, report, cluster_type_names, site_names)
+    if hosts_map := load(data_dir / CLUSTER_HOSTS, ClusterHostRow, report):
+        device_site_index = devices.device_sites if all_devices_loaded else None
+        check_cluster_hosts(hosts_map, report, device_site_index, cluster_sites)
+    if vms := load(data_dir / VIRTUAL_MACHINES, VirtualMachineRow, report):
+        vm_sites = check_virtual_machines(
+            vms, report, site_names, cluster_sites, platform_makers, tenants
+        )
+    if addresses := load(data_dir / VM_ADDRESSES, VmAddressRow, report):
+        check_vm_addresses(addresses, report, vm_sites, vrf_names, site_prefixes, tenants)
 
     site_groups.report_unchecked(report)
     tenants.report_unchecked(report)

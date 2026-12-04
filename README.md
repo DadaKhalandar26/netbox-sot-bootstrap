@@ -4,7 +4,7 @@ Load a complete, synthetic global-enterprise NetBox Source of Truth from version
 CSV files. The data is validated before anything touches the API, and every re-run is idempotent.
 
 > **Status: work in progress.** The dataset is complete. The offline validator covers every
-> file up to and including cables (`00_` → `22_`); the remaining files and the loader are next
+> file up to and including virtualization (`00_` → `26_`); the remaining files and the loader are next
 > (see [Roadmap](#roadmap)). This is a lab project;
 > nothing here runs in production.
 
@@ -37,7 +37,7 @@ A fictional enterprise, sized to behave like a real one.
 | Tenants / site groups | 1 / 3 | `00_tenants.csv`, `00_site_groups.csv` |
 | Regions (continent → country → state → city) | 148 | `01_regions.csv` |
 | Sites (DC / HQ / branch) | 59 | `05_sites.csv` |
-| Manufacturers / device roles / platforms | 6 / 13 / 6 | `02_…`, `03_…`, `04_…` |
+| Manufacturers / device roles / platforms (network OS + VM guest OS) | 6 / 13 / 9 | `02_…`, `03_…`, `04_…` |
 | Device types (NetBox devicetype-library YAML) | 14 | `device_types/<Maker>/<model>.yaml` |
 | Locations (halls, MDFs, IDFs, floors) | 252 | `07_locations.csv` |
 | Rack roles / rack types | 4 / 4 | `07a_rack_roles.csv`, `07b_rack_types.csv` |
@@ -50,7 +50,8 @@ A fictional enterprise, sized to behave like a real one.
 | VRFs / prefix & VLAN roles | 2 / 6 | `12a_vrfs.csv`, `12b_ipam_roles.csv` |
 | Prefixes: regional containers / site prefixes | 24 / 362 | `14_…`, `15_…` |
 | Port channels (24 LAGs + 48 members) / cables (leaf ↔ ESX host, 25G) | 72 / 48 | `21_…`, `22_…` |
-| Virtual machines | 60 | `25_virtual_machines.csv` |
+| Cluster types / vSphere clusters (one per DC) / ESX hosts in them | 1 / 6 / 18 | `22a_…`, `23_…`, `24_…` |
+| Virtual machines / their IP addresses | 60 / 60 | `25_…`, `26_…` |
 | Wireless LANs | 159 | `28_wireless_lans.csv` |
 | Config contexts (per region) | 4 | `29_config_context_*.json` |
 
@@ -64,11 +65,13 @@ library file can be dropped in as is. They depend only on manufacturers and load
 `02_`. Their heights and depths drive the rack checks; their interface lists drive the
 port-channel and cable checks.
 
-**Known gap:** the files from `23_` onward still reference objects that `data/` does not
+**Known gap:** the files from `27_` onward still reference objects that `data/` does not
 define yet, such as contacts and contact roles. Circuits have no terminations yet, so they are
 not tied to a site.
 
 Prefixes name their **site** and VLAN **VID**; the VLAN is that VID in the site's VLAN group.
+Clusters name their **site** too, and every VM IP is an explicit address (`10.1.51.11/24`),
+never "the next free one", so a re-run assigns the same addresses.
 No file holds a NetBox database ID.
 Partial definitions live in `legacy/static_inventory/`. The validator covers files one at a
 time, and each new file brings its missing definitions with it.
@@ -91,7 +94,8 @@ What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `02_manufact
 `06_vlan_groups`, `12a_vrfs`, `12b_ipam_roles`, `13_vlans`, `14_prefix_scoped`,
 `15_prefixes_with_vlan`, `03_device_roles`, `04_device_platforms`, `device_types/`,
 `16_devices_with_rack`, `17_devices_with_rack_position`, `18_power_panels`, `19_power_feeds`,
-`20_pdus`, `21_portchannel`, `22_cables`):
+`20_pdus`, `21_portchannel`, `22_cables`, `22a_cluster_types`, `23_clusters`,
+`24_device_mapping`, `25_virtual_machines`, `26_vm_ip_assignment`):
 
 | Check | Example error |
 |---|---|
@@ -118,6 +122,8 @@ What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `02_manufact
 | Port channels: the device exists; a member is an interface of its device type, with the same type, and its LAG is defined **above** it on the same device; a LAG reuses no physical name and joins no other LAG | `device type 'Nexus 93180YC-FX' defines Ethernet1/3 as '25gbase-x-sfp28'` |
 | Cables: NetBox's cable types, statuses and length units; both ends are physical interfaces of their device types (never a LAG), each cabled once; a length needs a unit | `interface already has a cable, on line 4` |
 | A fibre cable never ends on a copper RJ-45 port (`*base-t`) | `a fibre cable (smf-os2) cannot end on a copper RJ-45 port (1000base-t)` |
+| Clusters: type and site exist. Hosts: a defined device at its cluster's site, in one cluster only. VMs: site, cluster, platform exist; at the cluster's site; names unique; vCPUs ≥ 0.01, memory and disk whole MB | `is at site 'FR-PAR-BO1', but cluster 'DC1-CLUSTER' is at site 'FR-PAR-DC1'` |
+| VM addresses: a real address with a prefix length; the VM and VRF exist; unique per VRF; not an IPv4 network or broadcast address; inside a prefix of the VM's site in that VRF, with its length | `sits in 10.1.51.0/24, so it needs /24` |
 | Only one tenants / site groups file | `more than one tenant file; keep only one` |
 
 Design choices:
@@ -188,7 +194,8 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] Validator covers devices: device types as YAML, rack fit and unit clashes checked
 - [x] Validator covers power: panels, feeds and PDUs; PDUs moved to the APC AP8865 to match their feeds
 - [x] Validator covers port channels and cables; ESX hosts gained 25G ports so fibre meets fibre
-- [ ] Extend the validator to the remaining files (`23_` → `30_`), defining what each one references
+- [x] Validator covers virtualization: cluster types, cluster sites, guest-OS platforms, explicit VM addresses
+- [ ] Extend the validator to the remaining files (`27_` → `30_`), defining what each one references
 - [ ] Idempotent loader: ensure/upsert, dry-run (`plan`) mode, per-file change summary
 - [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
 - [ ] CLI: `validate` · `plan` · `apply`

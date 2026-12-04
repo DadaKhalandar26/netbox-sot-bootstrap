@@ -80,6 +80,26 @@ def _check_network(value: str) -> str:
 
 Network = Annotated[str, AfterValidator(_check_network)]
 
+
+def _check_address(value: str) -> str:
+    """An IP address with its prefix length, such as ``10.1.1.11/24``."""
+    if "/" not in value:
+        raise ValueError("needs a prefix length, such as 10.1.1.11/24")
+    try:
+        ipaddress.ip_interface(value)
+    except ValueError:
+        raise ValueError("is not an IP address such as 10.1.1.11/24") from None
+    return value
+
+
+Address = Annotated[str, AfterValidator(_check_address)]
+IpStatus = Literal["active", "reserved", "deprecated", "dhcp", "slaac"]
+
+# Virtualization. NetBox stores memory and disk in MB; vCPUs may be fractional.
+ClusterStatus = Literal["planned", "staging", "active", "decommissioning", "offline"]
+VCpus = Annotated[Decimal, Field(ge=Decimal("0.01"), max_digits=6, decimal_places=2)]
+Megabytes = Annotated[int, Field(ge=0, le=2_147_483_647)]
+
 # Devices. Device and interface names are capped at 64 characters in NetBox.
 DeviceName = Annotated[str, StringConstraints(min_length=1, max_length=64)]
 DeviceStatus = Literal[
@@ -392,6 +412,52 @@ class CableRow(Row):
     color: Color | None = None
     length: CableLength | None = None
     length_unit: LengthUnit | None = None
+    description: Description | None = None
+
+
+class ClusterTypeRow(Row):
+    name: Name
+    slug: Slug
+    description: Description | None = None
+
+
+class ClusterRow(Row):
+    name: Name
+    type: Name
+    status: ClusterStatus
+    site: Name | None = None  # the cluster's scope; its hosts and VMs must be at this site
+    description: Description | None = None
+
+
+class ClusterHostRow(Row):
+    """A device (hypervisor host) that belongs to a cluster."""
+
+    device_name: DeviceName
+    cluster_name: Name
+
+
+class VirtualMachineRow(Row):
+    # NetBox needs a site or a cluster; the dataset gives both, so both are required here.
+    name: DeviceName
+    site: Name
+    cluster: Name
+    platform: Name | None = None
+    vcpus: VCpus | None = None
+    memory: Megabytes | None = None
+    disk: Megabytes | None = None
+    tenant: Name | None = None
+    description: Description | None = None
+
+
+class VmAddressRow(Row):
+    """An IP address on a VM interface. The interface is created by name if it is missing."""
+
+    vm_name: DeviceName
+    interface: DeviceName
+    address: Address
+    status: IpStatus
+    vrf: Name | None = None  # blank means the global table
+    tenant: Name | None = None
     description: Description | None = None
 
 
