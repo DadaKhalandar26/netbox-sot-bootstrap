@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Generic, TypeVar
@@ -60,6 +60,12 @@ class Spec(Generic[R]):
     record_key: Callable[[Record], Key]  # ... and of an object NetBox returns
     desired: Callable[[R], dict[str, Value]]  # the fields this row sets, as the API names them
     parent: Callable[[R], Key | None] | None = None  # same-kind parent, created first
+    # For a row that needs another file to say what it means (a site prefix finds its VLAN in
+    # the site's VLAN group): builds ``desired`` from the data folder at the start of a run.
+    bind: Callable[[Path], Callable[[R], dict[str, Value]]] | None = None
+
+    def bound(self, data_dir: Path) -> Spec[R]:
+        return self if self.bind is None else replace(self, desired=self.bind(data_dir))
 
 
 class Registry:
@@ -324,11 +330,12 @@ def _run(
 ) -> Plan:
     registry = Registry(api, specs)
     result = Plan()
-    for spec in specs:
-        path = find_file(data_dir, spec.file)
+    for unbound in specs:
+        path = find_file(data_dir, unbound.file)
         if path is None:
-            result.missing.append(spec.file)
+            result.missing.append(unbound.file)
             continue
+        spec = unbound.bound(data_dir)
         file_plan = plan_file(spec, path.name, read_rows(path, spec.model), registry)
         if apply:
             try:

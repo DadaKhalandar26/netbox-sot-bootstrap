@@ -1,44 +1,66 @@
 """Which data file loads into which NetBox endpoint, and how its columns map to API fields.
 
-``SPECS`` is in load order. It covers ``00_`` → ``08_`` so far (organisation, sites, locations
-and racks); later files are added the same way.
+``SPECS`` is in load order. It covers ``00_`` → ``15_`` so far (organisation, sites, locations,
+racks, circuits and IPAM); later files are added the same way.
 
-Natural keys follow the validator's uniqueness rules: most objects by name, locations and racks
-by site and name (their names only need to be unique per site), rack types by model.
+Natural keys follow the validator's uniqueness rules: most objects by name; locations and racks
+by site and name; provider accounts and networks by provider and name; circuits by provider and
+circuit ID; VLANs by group and VID; prefixes by VRF and network; rack types by model.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
-from netbox_sot_bootstrap.engine import Key, Ref, Spec, Value
+from netbox_sot_bootstrap.engine import Key, LoadError, Ref, Spec, Value, read_rows
 from netbox_sot_bootstrap.models import (
+    CircuitRow,
+    CircuitTypeRow,
     DeviceRoleRow,
+    IpamRoleRow,
     LocationRow,
     ManufacturerRow,
     PlatformRow,
+    PrefixRow,
+    ProviderAccountRow,
+    ProviderNetworkRow,
+    ProviderRow,
     RackRoleRow,
     RackRow,
     RackTypeRow,
     RegionRow,
     SiteGroupRow,
+    SitePrefixRow,
     SiteRow,
     TenantRow,
     VlanGroupRow,
+    VlanRow,
+    VrfRow,
 )
 from netbox_sot_bootstrap.netbox import Record
 from netbox_sot_bootstrap.validate import (
+    CIRCUIT_TYPES,
+    CIRCUITS,
+    CONTAINER_PREFIXES,
     DEVICE_ROLES,
+    IPAM_ROLES,
     LOCATIONS,
     MANUFACTURERS,
     PLATFORMS,
+    PROVIDER_ACCOUNTS,
+    PROVIDER_NETWORKS,
+    PROVIDERS,
     RACK_ROLES,
     RACK_TYPES,
     RACKS,
     REGIONS,
+    SITE_PREFIXES,
     SITES,
     VLAN_GROUPS,
+    VLANS,
+    VRFS,
 )
 
 
@@ -143,6 +165,110 @@ def _rack(row: RackRow) -> dict[str, Value]:
         "role": _ref("rack-role", row.role),
         "rack_type": _ref("rack-type", row.rack_type),
     }
+
+
+# --- circuits --------------------------------------------------------------------------------
+
+
+def _by_provider(record: Record, field: str = "name") -> Key:
+    return (str(record["provider"]["name"]), str(record[field] or ""))
+
+
+def _provider_account(row: ProviderAccountRow) -> dict[str, Value]:
+    return {
+        "provider": Ref("provider", (row.provider,)),
+        "name": row.name,
+        "account": row.account,
+        "description": _text(row.description),
+    }
+
+
+def _provider_network(row: ProviderNetworkRow) -> dict[str, Value]:
+    return {
+        "provider": Ref("provider", (row.provider,)),
+        "name": row.name,
+        "description": _text(row.description),
+    }
+
+
+def _circuit(row: CircuitRow) -> dict[str, Value]:
+    # An account is named per provider, so the circuit's own provider completes its key.
+    return {
+        "cid": row.cid,
+        "provider": Ref("provider", (row.provider,)),
+        "type": Ref("circuit-type", (row.type,)),
+        "provider_account": _ref("provider-account", row.provider, row.provider_account),
+        "status": row.status,
+        "commit_rate": row.commit_rate,
+    }
+
+
+# --- IPAM ------------------------------------------------------------------------------------
+# A VLAN is known by its group and VID (NetBox's own uniqueness rule); a prefix by its VRF and
+# network. "" stands for "no group" / "the global table" in a key.
+
+
+def _vlan_key(record: Record) -> Key:
+    group = record.get("group")
+    return (str(group["name"]) if group else "", str(record["vid"]))
+
+
+def _prefix_key(record: Record) -> Key:
+    vrf = record.get("vrf")
+    return (str(vrf["name"]) if vrf else "", str(record["prefix"]))
+
+
+def _vrf(row: VrfRow) -> dict[str, Value]:
+    return {"name": row.name, "rd": row.rd, "description": _text(row.description)}
+
+
+def _ipam_role(row: IpamRoleRow) -> dict[str, Value]:
+    return {**_named(row), "weight": row.weight}
+
+
+def _vlan(row: VlanRow) -> dict[str, Value]:
+    return {
+        "name": row.name,
+        "vid": row.vid,
+        "group": _ref("vlan-group", row.group),
+        "role": _ref("ipam-role", row.role),
+        "status": row.status,
+        "description": _text(row.description),
+    }
+
+
+def _prefix(row: PrefixRow) -> dict[str, Value]:
+    return {
+        "prefix": row.prefix,
+        "vrf": _ref("vrf", row.vrf),
+        "status": row.status,
+        "description": _text(row.description),
+    }
+
+
+def _site_prefix(data_dir: Path) -> Callable[[SitePrefixRow], dict[str, Value]]:
+    """A site prefix names its VLAN by VID; the VLAN is that VID in the site's VLAN group,
+    which ``06_vlan_groups.csv`` names (the validator allows one group per site)."""
+    group_of: dict[str, str] = {}
+    for _, group in read_rows(data_dir / VLAN_GROUPS, VlanGroupRow):
+        if group.site is not None:
+            group_of.setdefault(group.site, group.name)
+
+    def desired(row: SitePrefixRow) -> dict[str, Value]:
+        vlan = None
+        if row.vlan is not None and row.site is not None:
+            if row.site not in group_of:  # the validator reports this first
+                raise LoadError(f"site {row.site!r} has no VLAN group in {VLAN_GROUPS}")
+            vlan = Ref("vlan", (group_of[row.site], str(row.vlan)))
+        return {
+            **_prefix(row),
+            # NetBox 4.2+ scopes a prefix with a (type, id) pair instead of a site field.
+            "scope_type": "dcim.site" if row.site else None,
+            "scope_id": _ref("site", row.site),
+            "vlan": vlan,
+        }
+
+    return desired
 
 
 SPECS: tuple[Spec[Any], ...] = (
@@ -256,5 +382,98 @@ SPECS: tuple[Spec[Any], ...] = (
         row_key=lambda row: (row.site, row.name),
         record_key=_by_site_and_name,
         desired=_rack,
+    ),
+    Spec(
+        file=PROVIDERS,
+        model=ProviderRow,
+        kind="provider",
+        endpoint="circuits.providers",
+        row_key=_name_only,
+        record_key=_by_name,
+        desired=_named,
+    ),
+    Spec(
+        file=CIRCUIT_TYPES,
+        model=CircuitTypeRow,
+        kind="circuit-type",
+        endpoint="circuits.circuit-types",
+        row_key=_name_only,
+        record_key=_by_name,
+        desired=_named,
+    ),
+    Spec(
+        file=PROVIDER_ACCOUNTS,
+        model=ProviderAccountRow,
+        kind="provider-account",
+        endpoint="circuits.provider-accounts",
+        row_key=lambda row: (row.provider, row.name),
+        record_key=_by_provider,
+        desired=_provider_account,
+    ),
+    Spec(
+        file=PROVIDER_NETWORKS,
+        model=ProviderNetworkRow,
+        kind="provider-network",
+        endpoint="circuits.provider-networks",
+        row_key=lambda row: (row.provider, row.name),
+        record_key=_by_provider,
+        desired=_provider_network,
+    ),
+    Spec(
+        file=CIRCUITS,
+        model=CircuitRow,
+        kind="circuit",
+        endpoint="circuits.circuits",
+        row_key=lambda row: (row.provider, row.cid),
+        record_key=lambda record: _by_provider(record, "cid"),
+        desired=_circuit,
+    ),
+    Spec(
+        file=VRFS,
+        model=VrfRow,
+        kind="vrf",
+        endpoint="ipam.vrfs",
+        row_key=_name_only,
+        record_key=_by_name,
+        desired=_vrf,
+    ),
+    Spec(
+        file=IPAM_ROLES,
+        model=IpamRoleRow,
+        kind="ipam-role",
+        endpoint="ipam.roles",
+        row_key=_name_only,
+        record_key=_by_name,
+        desired=_ipam_role,
+    ),
+    Spec(
+        file=VLANS,
+        model=VlanRow,
+        kind="vlan",
+        endpoint="ipam.vlans",
+        row_key=lambda row: (row.group or "", str(row.vid)),
+        record_key=_vlan_key,
+        desired=_vlan,
+    ),
+    # Container and site prefixes share NetBox's prefix endpoint but are separate files, so
+    # each gets its own kind; nothing refers to a prefix by reference.
+    Spec(
+        file=CONTAINER_PREFIXES,
+        model=PrefixRow,
+        kind="container-prefix",
+        endpoint="ipam.prefixes",
+        row_key=lambda row: (row.vrf or "", row.prefix),
+        record_key=_prefix_key,
+        desired=_prefix,
+    ),
+    Spec(
+        file=SITE_PREFIXES,
+        model=SitePrefixRow,
+        kind="site-prefix",
+        endpoint="ipam.prefixes",
+        row_key=lambda row: (row.vrf or "", row.prefix),
+        record_key=_prefix_key,
+        desired=_prefix,  # replaced by bind(), which knows each site's VLAN group
+        bind=_site_prefix,
     ),
 )
