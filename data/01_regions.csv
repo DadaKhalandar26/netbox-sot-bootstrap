@@ -1,5 +1,11 @@
 name,parent,slug,description
 Middle East,,middle-east,Region (Continent)
+North America,,north-america,Region (Continent)
+South America,,south-america,Region (Continent)
+Europe,,europe,Region (Continent)
+Africa,,africa,Region (Continent)
+Asia Pacific,,asia-pacific,Region (Continent)
+United States,North America,united-states,Country
 Illinois,United States,illinois,State/Province
 Chicago,Illinois,chicago,City
 Texas,United States,texas,State/Province
@@ -17,13 +23,16 @@ Massachusetts,United States,massachusetts,State/Province
 Boston,Massachusetts,boston,City
 Arizona,United States,arizona,State/Province
 Phoenix,Arizona,phoenix,City
+California,United States,california,State/Province
 Los Angeles,California,los-angeles,City
+Canada,North America,canada,Country
 British Columbia,Canada,british-columbia,State/Province
 Vancouver,British Columbia,vancouver,City
 Quebec,Canada,quebec,State/Province
 Montreal,Quebec,montreal,City
 Mexico,North America,mexico,Country
 Mexico City,Mexico,mexico-city,City
+Brazil,South America,brazil,Country
 Rio de Janeiro State,Brazil,rio-de-janeiro-state,State/Province
 Rio de Janeiro,Rio de Janeiro State,rio-de-janeiro,City
 Colombia,South America,colombia,Country
@@ -37,6 +46,7 @@ Lima,Peru,lima,City
 France,Europe,france,Country
 Ile-de-France,France,ile-de-france,State/Province
 Paris,Ile-de-France,paris,City
+Germany,Europe,germany,Country
 Bavaria,Germany,bavaria,State/Province
 Munich,Bavaria,munich,City
 Hesse,Germany,hesse,State/Province
@@ -82,6 +92,7 @@ Riyadh,Riyadh Province,riyadh,City
 Egypt,Africa,egypt,Country
 Cairo Governorate,Egypt,cairo-governorate,State/Province
 Cairo,Cairo Governorate,cairo,City
+South Africa,Africa,south-africa,Country
 Gauteng,South Africa,gauteng,State/Province
 Johannesburg,Gauteng,johannesburg,City
 Nigeria,Africa,nigeria,Country
@@ -121,12 +132,14 @@ Manila,Metro Manila,manila,City
 Vietnam,Asia Pacific,vietnam,Country
 Hanoi Municipality,Vietnam,hanoi-municipality,State/Province
 Hanoi,Hanoi Municipality,hanoi,City
+India,Asia Pacific,india,Country
 Delhi Territory,India,delhi-territory,State/Province
 Delhi,Delhi Territory,delhi,City
 Telangana,India,telangana,State/Province
 Hyderabad,Telangana,hyderabad,City
 Tamil Nadu,India,tamil-nadu,State/Province
 Chennai,Tamil Nadu,chennai,City
+Maharashtra,India,maharashtra,State/Province
 Pune,Maharashtra,pune,City
 Pakistan,Asia Pacific,pakistan,Country
 Sindh,Pakistan,sindh,State/Province
