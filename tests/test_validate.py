@@ -113,15 +113,22 @@ GOOD_DEVICE_TYPES = {
         "u_height: 1\nis_full_depth: false\npart_number: N9K-C93180YC-FX\n"
         "interfaces:\n  - {name: Ethernet1/1, type: 25gbase-x-sfp28}\n"
         "  - {name: Ethernet1/2, type: 25gbase-x-sfp28}\n"
+        "  - {name: Ethernet1/3, type: 25gbase-x-sfp28}\n"
         "console-ports:\n  - {name: console, type: rj-45}\n"  # library keys we do not model
     ),
     "Cisco/spine.yaml": (
         "manufacturer: Cisco\nmodel: Nexus 9508\nslug: cisco-n9k-c9508\nu_height: 13\n"
         "is_full_depth: true\n"
     ),
-    "Cisco/ap.yaml": "manufacturer: Cisco\nmodel: Catalyst 9130AXI-E\nslug: c9130\nu_height: 0\n",
+    "Cisco/ap.yaml": (
+        "manufacturer: Cisco\nmodel: Catalyst 9130AXI-E\nslug: c9130\nu_height: 0\n"
+        "interfaces:\n  - {name: radio0, type: ieee802.11ax}\n"  # a dot in the type: allowed
+    ),
     "HPE/dl380.yaml": (
         "manufacturer: HPE\nmodel: ProLiant DL380 Gen10\nslug: hpe-dl380-gen10\nu_height: 2\n"
+        "interfaces:\n"
+        "  - {name: Gig-E 1, type: 1000base-t}\n  - {name: Gig-E 2, type: 1000base-t}\n"
+        "  - {name: SFP28 1, type: 25gbase-x-sfp28}\n  - {name: SFP28 2, type: 25gbase-x-sfp28}\n"
     ),  # is_full_depth defaults to true, as in NetBox
     "APC/pdu.yaml": (
         "manufacturer: APC\nmodel: AP8865\nslug: apc-ap8865\nu_height: 0\nis_full_depth: false\n"
@@ -161,6 +168,25 @@ GOOD_PDUS = [
     "PDU-1B,PDU,,AP8865,APC,FR-PAR-DC1,Room A,RK-01,active,,rear",
 ]
 
+PORT_CHANNELS_HEADER = "device,name,type,lag_name,description"
+CABLES_HEADER = (
+    "side_a_device,side_a_type,side_a_name,side_b_device,side_b_type,side_b_name,type,status,"
+    "color,length,length_unit,description"
+)
+GOOD_PORT_CHANNELS = [
+    "LEAF-01,Port-channel1,lag,,",
+    "LEAF-01,Ethernet1/1,25gbase-x-sfp28,Port-channel1,",
+    "LEAF-01,Ethernet1/2,25gbase-x-sfp28,Port-channel1,",
+    "LEAF-02,Port-channel1,lag,,",  # same name, other device: allowed
+]
+GOOD_CABLES = [
+    "LEAF-01,dcim.interface,Ethernet1/1,ESX-01,dcim.interface,SFP28 1,"
+    "smf-os2,connected,4caf50,10,m,",
+    "LEAF-01,dcim.interface,Ethernet1/2,ESX-01,dcim.interface,SFP28 2,mmf-om4,planned,,2.5,m,",
+    # Copper to an SFP28 port is allowed (a copper SFP module); type and length are optional.
+    "LEAF-02,dcim.interface,Ethernet1/1,ESX-01,dcim.interface,Gig-E 1,,connected,,,,",
+]
+
 # Files that point at sites, emptied by tests that shrink 05_sites.csv.
 SITE_DEPENDENT = {
     "07_locations.csv": LOCATIONS_HEADER,
@@ -173,6 +199,8 @@ SITE_DEPENDENT = {
     "18_power_panels.csv": POWER_PANELS_HEADER,
     "19_power_feeds.csv": POWER_FEEDS_HEADER,
     "20_pdus.csv": PDUS_HEADER,
+    "21_portchannel.csv": PORT_CHANNELS_HEADER,
+    "22_cables.csv": CABLES_HEADER,
 }
 
 
@@ -215,6 +243,8 @@ def dataset(tmp_path: Path) -> Path:
     write(tmp_path, "18_power_panels.csv", POWER_PANELS_HEADER, GOOD_POWER_PANELS)
     write(tmp_path, "19_power_feeds.csv", POWER_FEEDS_HEADER, GOOD_POWER_FEEDS)
     write(tmp_path, "20_pdus.csv", PDUS_HEADER, GOOD_PDUS)
+    write(tmp_path, "21_portchannel.csv", PORT_CHANNELS_HEADER, GOOD_PORT_CHANNELS)
+    write(tmp_path, "22_cables.csv", CABLES_HEADER, GOOD_CABLES)
     return tmp_path
 
 
@@ -263,6 +293,8 @@ def test_good_dataset_is_clean(dataset: Path) -> None:
         "18_power_panels.csv": 3,
         "19_power_feeds.csv": 3,
         "20_pdus.csv": 2,
+        "21_portchannel.csv": 4,
+        "22_cables.csv": 3,
     }
 
 
@@ -1180,7 +1212,7 @@ def test_duplicate_device_name_in_one_file(dataset: Path) -> None:
 
 def test_device_names_are_unique_across_files(dataset: Path) -> None:
     host = "LEAF-01,Server,,ProLiant DL380 Gen10,HPE,FR-PAR-DC1,,,active,,,"
-    write(dataset, "17_devices_with_rack_position.csv", HOSTS_HEADER, [host])
+    write(dataset, "17_devices_with_rack_position.csv", HOSTS_HEADER, [*GOOD_HOSTS, host])
     error = only_error(dataset)
     assert (error.file, error.message) == (
         "17_devices_with_rack_position.csv",
@@ -1500,6 +1532,157 @@ def test_pdu_file_needs_no_position_column(dataset: Path) -> None:
     assert validate_dataset(dataset).issues == []
 
 
+# --- port channels --------------------------------------------------------------------------
+
+
+def write_port_channels(dataset: Path, *extra: str) -> None:
+    rows = [*GOOD_PORT_CHANNELS, *extra]
+    write(dataset, "21_portchannel.csv", PORT_CHANNELS_HEADER, rows)
+
+
+@pytest.mark.parametrize(
+    ("row", "column", "message"),
+    [
+        ("NOPE-01,Port-channel1,lag,,", "device", "device is not defined in 16_"),
+        (
+            "LEAF-01,Port-channel2,lag,Port-channel1,",
+            "lag_name",
+            "a LAG cannot be a member of another LAG",
+        ),
+        (
+            "LEAF-01,Ethernet1/3,lag,,",
+            "name",
+            "a LAG cannot reuse the name of a physical interface of device type 'Nexus 93180YC-FX'",
+        ),
+        (
+            "LEAF-01,Ethernet1/99,25gbase-x-sfp28,Port-channel1,",
+            "name",
+            "not an interface of device type 'Nexus 93180YC-FX'",
+        ),
+        (
+            "LEAF-01,Ethernet1/3,10gbase-t,Port-channel1,",
+            "type",
+            "device type 'Nexus 93180YC-FX' defines Ethernet1/3 as '25gbase-x-sfp28'",
+        ),
+        (
+            "LEAF-01,Ethernet1/3,25gbase-x-sfp28,Port-channel9,",
+            "lag_name",
+            "LAG is not defined for this device in 21_portchannel.csv",
+        ),
+        (
+            "LEAF-01,Ethernet1/1,25gbase-x-sfp28,Port-channel1,",
+            "name",
+            "duplicate interface on this device, first used on line 3",
+        ),
+        (
+            "LEAF-01,Ethernet1/3,25G SFP28,Port-channel1,",
+            "type",
+            "must be a NetBox interface type, such as 1000base-t or lag",
+        ),
+    ],
+)
+def test_port_channel_rules(dataset: Path, row: str, column: str, message: str) -> None:
+    write_port_channels(dataset, row)
+    error = only_error(dataset)
+    assert (error.file, error.line, error.column) == ("21_portchannel.csv", 6, column)
+    assert message in error.message
+
+
+def test_lag_on_another_device_does_not_count(dataset: Path) -> None:
+    # Port-channel1 exists on LEAF-01, but this member is on LEAF-02, whose own LAG is fine.
+    write_port_channels(dataset, "LEAF-02,Ethernet1/3,25gbase-x-sfp28,Port-channel2,")
+    error = only_error(dataset)
+    assert (error.column, error.value) == ("lag_name", "Port-channel2")
+
+
+def test_lag_must_be_defined_above_its_members(dataset: Path) -> None:
+    rows = ["LEAF-01,Ethernet1/1,25gbase-x-sfp28,Port-channel1,", "LEAF-01,Port-channel1,lag,,"]
+    write(dataset, "21_portchannel.csv", PORT_CHANNELS_HEADER, rows)
+    error = only_error(dataset)
+    assert (error.line, error.message) == (
+        2,
+        "LAG is defined further down; move it above this row",
+    )
+
+
+def test_missing_device_file_does_not_cascade_to_interfaces(dataset: Path) -> None:
+    (dataset / "17_devices_with_rack_position.csv").unlink()  # ESX-01 is cabled in 22_
+    error = only_error(dataset)
+    assert (error.file, error.message) == ("17_devices_with_rack_position.csv", "file not found")
+
+
+# --- cables ---------------------------------------------------------------------------------
+
+
+def write_cables(dataset: Path, *extra: str) -> None:
+    write(dataset, "22_cables.csv", CABLES_HEADER, [*GOOD_CABLES, *extra])
+
+
+def cable(
+    a_device: str = "LEAF-02",
+    a_name: str = "Ethernet1/2",
+    b_device: str = "ESX-01",
+    b_name: str = "Gig-E 2",
+    kind: str = "cat6",
+    status: str = "connected",
+    color: str = "",
+    length: str = "3",
+    unit: str = "m",
+    a_type: str = "dcim.interface",
+) -> str:
+    """One 22_cables.csv row; by default a valid copper cable from LEAF-02 to ESX-01."""
+    return (
+        f"{a_device},{a_type},{a_name},{b_device},dcim.interface,{b_name},{kind},{status},"
+        f"{color},{length},{unit},"
+    )
+
+
+@pytest.mark.parametrize(
+    ("row", "column", "message"),
+    [
+        (cable(a_type="dcim.frontport"), "side_a_type", "'dcim.interface'"),
+        (cable(status="active"), "status", "'decommissioning'"),
+        (cable(kind="fiber"), "type", "'smf-os2'"),
+        (cable(length="-1"), "length", "greater than 0"),
+        (cable(length="ten"), "length", "must be a number"),
+        (cable(unit="metres"), "length_unit", "'ft'"),
+        (cable(color="#4caf50"), "color", "6 lowercase hex digits"),
+        (cable(length="3", unit=""), "length_unit", "a cable length needs a unit"),
+        (cable(b_device="ESX-99"), "side_b_device", "device is not defined in 16_"),
+        (
+            cable(b_name="Gig-E 9"),
+            "side_b_name",
+            "not an interface of device type 'ProLiant DL380 Gen10'",
+        ),
+        (
+            cable(a_device="LEAF-01", a_name="Port-channel1"),
+            "side_a_name",
+            "a LAG is virtual and cannot be cabled; cable its member interfaces",
+        ),
+        (
+            cable(a_name="Ethernet1/1"),
+            "side_a_name",
+            "interface already has a cable, on line 4",
+        ),
+        (
+            cable(b_device="LEAF-02", b_name="Ethernet1/2"),
+            "side_b_name",
+            "a cable cannot connect an interface to itself",
+        ),
+        (
+            cable(kind="smf-os2"),
+            "side_b_name",
+            "a fibre cable (smf-os2) cannot end on a copper RJ-45 port (1000base-t)",
+        ),
+    ],
+)
+def test_cable_rules(dataset: Path, row: str, column: str, message: str) -> None:
+    write_cables(dataset, row)
+    error = only_error(dataset)
+    assert (error.file, error.line, error.column) == ("22_cables.csv", 5, column)
+    assert message in error.message
+
+
 # --- command line ---------------------------------------------------------------------------
 
 runner = CliRunner()
@@ -1558,4 +1741,6 @@ def test_real_dataset_is_clean(data_dir: Path) -> None:
         "18_power_panels.csv",
         "19_power_feeds.csv",
         "20_pdus.csv",
+        "21_portchannel.csv",
+        "22_cables.csv",
     }

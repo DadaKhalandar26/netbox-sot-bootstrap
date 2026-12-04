@@ -8,6 +8,7 @@ exist?", live in :mod:`netbox_sot_bootstrap.validate`.
 from __future__ import annotations
 
 import ipaddress
+from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -105,6 +106,27 @@ def _not_zero(value: int) -> int:
 Voltage = Annotated[int, Field(ge=-32768, le=32767), AfterValidator(_not_zero)]
 Amperage = Annotated[int, Field(ge=1, le=32767)]
 Utilization = Annotated[int, Field(ge=1, le=100)]  # percent of the feed's capacity
+
+# Interfaces and cables. NetBox's interface types (1000base-t, 25gbase-x-sfp28, lag, ...) are a
+# long, version-dependent list, so only their shape is checked here.
+INTERFACE_TYPE_PATTERN = r"^[-a-z0-9_.]+$"  # dots for wireless types such as ieee802.11ax
+InterfaceType = Annotated[
+    str, StringConstraints(min_length=1, max_length=50, pattern=INTERFACE_TYPE_PATTERN)
+]
+LAG = "lag"  # the interface type of a port channel
+# Only interfaces are cabled so far; power, console and front/rear ports come when the
+# dataset uses them.
+TerminationType = Literal["dcim.interface"]
+CableStatus = Literal["connected", "planned", "decommissioning"]
+CableType = Literal[
+    "cat3", "cat5", "cat5e", "cat6", "cat6a", "cat7", "cat7a", "cat8",
+    "dac-active", "dac-passive", "mrj21-trunk", "coaxial",
+    "mmf", "mmf-om1", "mmf-om2", "mmf-om3", "mmf-om4", "mmf-om5",
+    "smf", "smf-os1", "smf-os2", "aoc", "power", "usb",
+]  # fmt: skip
+FIBRE_CABLES = frozenset({"mmf", "smf", "aoc"})  # prefixes: mmf-om4, smf-os2, ...
+LengthUnit = Literal["km", "m", "cm", "mi", "ft", "in"]
+CableLength = Annotated[Decimal, Field(gt=0, max_digits=8, decimal_places=2)]
 
 
 class Row(BaseModel):
@@ -348,6 +370,31 @@ class PowerFeedRow(Row):
     description: Description | None = None
 
 
+class PortChannelRow(Row):
+    """A LAG (``type`` lag), or a physical interface of the device's type joining one."""
+
+    device: DeviceName
+    name: DeviceName
+    type: InterfaceType
+    lag_name: DeviceName | None = None  # the LAG this interface is a member of
+    description: Description | None = None
+
+
+class CableRow(Row):
+    side_a_device: DeviceName
+    side_a_type: TerminationType
+    side_a_name: DeviceName
+    side_b_device: DeviceName
+    side_b_type: TerminationType
+    side_b_name: DeviceName
+    status: CableStatus
+    type: CableType | None = None
+    color: Color | None = None
+    length: CableLength | None = None
+    length_unit: LengthUnit | None = None
+    description: Description | None = None
+
+
 # --- device types: YAML files in the NetBox devicetype-library format -------------------------
 
 
@@ -355,7 +402,7 @@ class InterfaceTemplate(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     name: DeviceName
-    type: Annotated[str, StringConstraints(min_length=1, max_length=50)]
+    type: InterfaceType
 
 
 class DeviceTypeFile(BaseModel):

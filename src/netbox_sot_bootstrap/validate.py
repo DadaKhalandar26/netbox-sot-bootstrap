@@ -8,7 +8,8 @@ all together, so one run shows everything that needs fixing.
 Covered so far: tenants, site groups, regions, manufacturers, sites, locations, rack roles,
 rack types, racks, providers, circuit types, provider accounts, provider networks, circuits,
 VRFs, IPAM roles, VLAN groups, VLANs, prefixes, device roles, platforms, device types (YAML),
-devices, power panels, power feeds and PDUs. More files are added one at a time.
+devices, power panels, power feeds, PDUs, port channels and cables. More files are added one
+at a time.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 import csv
 import ipaddress
 import math
+import re
 from collections import Counter
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
@@ -28,6 +30,10 @@ from pydantic_core import ErrorDetails
 
 from netbox_sot_bootstrap.models import (
     COLOR_PATTERN,
+    FIBRE_CABLES,
+    INTERFACE_TYPE_PATTERN,
+    LAG,
+    CableRow,
     CircuitRow,
     CircuitTypeRow,
     DeviceRoleRow,
@@ -39,6 +45,7 @@ from netbox_sot_bootstrap.models import (
     ManufacturerRow,
     PduRow,
     PlatformRow,
+    PortChannelRow,
     PowerFeedRow,
     PowerPanelRow,
     PrefixRow,
@@ -84,6 +91,8 @@ HOSTS = "17_devices_with_rack_position.csv"
 POWER_PANELS = "18_power_panels.csv"
 POWER_FEEDS = "19_power_feeds.csv"
 PDUS = "20_pdus.csv"
+PORT_CHANNELS = "21_portchannel.csv"
+CABLES = "22_cables.csv"
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -182,11 +191,16 @@ def _describe(error: ErrorDetails) -> str:
     if kind == "missing" or error["input"] is None:  # blank cells arrive as None
         return "must not be empty"
     if kind == "string_pattern_mismatch":
-        if error.get("ctx", {}).get("pattern") == COLOR_PATTERN:
+        pattern = error.get("ctx", {}).get("pattern")
+        if pattern == COLOR_PATTERN:
             return "must be 6 lowercase hex digits without '#', such as 9e9e9e"
+        if pattern == INTERFACE_TYPE_PATTERN:
+            return "must be a NetBox interface type, such as 1000base-t or lag"
         return "may only contain lowercase letters, digits, '-' and '_'"
     if kind == "int_parsing":
         return "must be a whole number"
+    if kind == "decimal_parsing":
+        return "must be a number"
     if kind == "value_error":  # raised by our own validators, already worded for people
         return error["msg"].removeprefix("Value error, ")
     if kind == "literal_error":
@@ -769,9 +783,10 @@ def check_site_prefixes(
 
 @dataclass(frozen=True)
 class DeviceTypeInfo:
+    model: str
     u_height: float
     full_depth: bool
-    interfaces: frozenset[str]  # for the cable and port-channel checks that come later
+    interfaces: dict[str, str]  # interface name -> type, such as 'Ethernet1/1' -> '25gbase-x-sfp28'
 
 
 def _scalar(value: object) -> str:
@@ -838,19 +853,17 @@ def load_device_types(
             else:
                 first[key] = name
         seen: dict[str, int] = {}
+        interfaces: dict[str, str] = {}
         for index, interface in enumerate(device_type.interfaces):
             earlier = seen.setdefault(interface.name, index)
             if earlier != index:
                 column = f"interfaces.{index}.name"
                 message = f"duplicate interface name, first used at interfaces.{earlier}"
                 report.error(name, 0, column, interface.name, message)
+            interfaces.setdefault(interface.name, interface.type)
         found.setdefault(
             (maker, model),
-            DeviceTypeInfo(
-                device_type.u_height,
-                device_type.is_full_depth,
-                frozenset(i.name for i in device_type.interfaces),
-            ),
+            DeviceTypeInfo(model, device_type.u_height, device_type.is_full_depth, interfaces),
         )
 
     report.rows_checked[label] = len(paths)
@@ -885,6 +898,9 @@ class DeviceContext:
     platforms: dict[str, str] | None
     names: dict[str, tuple[str, int]] = field(default_factory=dict)  # name -> (file, line)
     units: dict[tuple[str, str, int, str], str] = field(default_factory=dict)  # -> device
+    # Every device by name, with its type (None when the type is unknown): what interfaces
+    # and cables are checked against.
+    types: dict[str, DeviceTypeInfo | None] = field(default_factory=dict)
 
 
 def _check_rack(
@@ -1001,6 +1017,7 @@ def check_devices(table: Table, report: Report, ctx: DeviceContext) -> None:
                 report.error(table.name, line, "platform", platform, message)
 
         if name:
+            ctx.types.setdefault(name, device_type)
             first = ctx.names.setdefault(name, (table.name, line))
             if first != (table.name, line):
                 where = f"line {first[1]}" if first[0] == table.name else f"{first[0]}:{first[1]}"
@@ -1086,6 +1103,135 @@ def check_power_feeds(
             _claim_unique(report, table, line, names, (site, panel, name), "name", what)
 
 
+# --- interfaces and cables -------------------------------------------------------------------
+
+DEVICE_FILES = f"{RACKED_DEVICES}, {HOSTS} or {PDUS}"
+
+
+def _is_rj45(interface_type: str) -> bool:
+    """A copper twisted-pair port, such as 1000base-t, 10gbase-t or 100base-tx."""
+    return re.search(r"base-t(x|1)?$", interface_type) is not None
+
+
+def check_port_channels(
+    table: Table, report: Report, devices: dict[str, DeviceTypeInfo | None] | None
+) -> dict[str, set[str]]:
+    """LAGs and their member interfaces.
+
+    A LAG (type ``lag``) is a new, virtual interface: it may not reuse a physical interface's
+    name and cannot itself join a LAG. Any other row is a physical interface: it must exist in
+    the device's type with the same type, and its LAG must be defined above it on the same
+    device. Interfaces are unique per device. Returns ``{device: LAG names}``.
+    """
+    every_lag = {(row["device"], row["name"]) for _, row in table.rows if row["type"] == LAG}
+    lags: dict[str, set[str]] = {}
+    seen = FirstSeen()
+
+    for line, row in table.rows:
+        device, name, kind, lag = row["device"], row["name"], row["type"], row["lag_name"]
+        if devices is not None and device and device not in devices:
+            message = f"device is not defined in {DEVICE_FILES}"
+            report.error(table.name, line, "device", device, message)
+            continue
+        if device and name:
+            what = "interface on this device"
+            _claim_unique(report, table, line, seen, (device, name), "name", what)
+        device_type = devices.get(device) if devices is not None else None
+
+        if kind == LAG:
+            if lag:
+                message = "a LAG cannot be a member of another LAG"
+                report.error(table.name, line, "lag_name", lag, message)
+            if device_type is not None and name in device_type.interfaces:
+                message = (
+                    f"a LAG cannot reuse the name of a physical interface of "
+                    f"device type {device_type.model!r}"
+                )
+                report.error(table.name, line, "name", name, message)
+            if device and name:
+                lags.setdefault(device, set()).add(name)
+            continue
+
+        # A malformed type is already reported by the row schema.
+        if device_type is not None and name and re.fullmatch(INTERFACE_TYPE_PATTERN, kind):
+            expected = device_type.interfaces.get(name)
+            if expected is None:
+                message = f"not an interface of device type {device_type.model!r}"
+                report.error(table.name, line, "name", name, message)
+            elif expected != kind:
+                message = f"device type {device_type.model!r} defines {name} as {expected!r}"
+                report.error(table.name, line, "type", kind, message)
+        if lag and lag not in lags.get(device, set()):
+            if (device, lag) in every_lag:
+                message = "LAG is defined further down; move it above this row"
+            else:
+                message = f"LAG is not defined for this device in {PORT_CHANNELS}"
+            report.error(table.name, line, "lag_name", lag, message)
+
+    return lags
+
+
+def check_cables(
+    table: Table,
+    report: Report,
+    devices: dict[str, DeviceTypeInfo | None] | None,
+    lags: dict[str, set[str]],
+) -> None:
+    """Both ends exist, are physical interfaces, and carry no other cable.
+
+    Also: a cable cannot loop back to the same interface, a length needs a unit, and a fibre
+    cable cannot end on a copper RJ-45 port.
+    """
+    cabled = FirstSeen()
+
+    for line, row in table.rows:
+        ends: list[tuple[str, str, str, str | None]] = []  # (side, device, interface, type)
+        for side in ("a", "b"):
+            device, name = row[f"side_{side}_device"], row[f"side_{side}_name"]
+            device_column, name_column = f"side_{side}_device", f"side_{side}_name"
+            if not device or not name:
+                continue
+            if devices is not None and device not in devices:
+                message = f"device is not defined in {DEVICE_FILES}"
+                report.error(table.name, line, device_column, device, message)
+                continue
+            if name in lags.get(device, set()):
+                message = "a LAG is virtual and cannot be cabled; cable its member interfaces"
+                report.error(table.name, line, name_column, name, message)
+                continue
+            device_type = devices.get(device) if devices is not None else None
+            port_type = None
+            if device_type is not None:
+                port_type = device_type.interfaces.get(name)
+                if port_type is None:
+                    message = f"not an interface of device type {device_type.model!r}"
+                    report.error(table.name, line, name_column, name, message)
+                    continue
+            ends.append((side, device, name, port_type))
+
+        if len(ends) == 2 and ends[0][1:3] == ends[1][1:3]:
+            message = "a cable cannot connect an interface to itself"
+            report.error(table.name, line, "side_b_name", ends[1][2], message)
+            continue
+
+        cable_type = row["type"]
+        fibre = cable_type.split("-")[0] in FIBRE_CABLES
+        for side, device, name, port_type in ends:
+            column = f"side_{side}_name"
+            first = cabled.claim((device, name), line)
+            if first is not None:
+                message = f"interface already has a cable, on line {first}"
+                report.error(table.name, line, column, name, message)
+            if fibre and port_type and _is_rj45(port_type):
+                message = (
+                    f"a fibre cable ({cable_type}) cannot end on a copper RJ-45 port ({port_type})"
+                )
+                report.error(table.name, line, column, name, message)
+
+        if row["length"] and not row["length_unit"]:
+            report.error(table.name, line, "length_unit", "", "a cable length needs a unit")
+
+
 def validate_dataset(data_dir: Path) -> Report:
     """Check ``data_dir`` and return every problem found. Never raises on bad data."""
     report = Report()
@@ -1168,10 +1314,16 @@ def validate_dataset(data_dir: Path) -> Report:
         device_types=device_types,
         platforms=platform_makers,
     )
+    # Interfaces and cables can only say "device not defined" if every device file loaded.
+    all_devices_loaded = True
     if racked := load(data_dir / RACKED_DEVICES, DeviceWithPlatformRow, report):
         check_devices(racked, report, devices)
+    else:
+        all_devices_loaded = False
     if hosts := load(data_dir / HOSTS, DeviceRow, report):
         check_devices(hosts, report, devices)
+    else:
+        all_devices_loaded = False
 
     panel_locations: dict[tuple[str, str], str] | None = None
     if panels := load(data_dir / POWER_PANELS, PowerPanelRow, report):
@@ -1180,6 +1332,15 @@ def validate_dataset(data_dir: Path) -> Report:
         check_power_feeds(feeds, report, site_names, location_keys, panel_locations, rack_info)
     if pdus := load(data_dir / PDUS, PduRow, report):
         check_devices(pdus, report, devices)  # PDUs are devices: same names, racks and types
+    else:
+        all_devices_loaded = False
+
+    device_index = devices.types if all_devices_loaded else None
+    lags: dict[str, set[str]] = {}
+    if port_channels := load(data_dir / PORT_CHANNELS, PortChannelRow, report):
+        lags = check_port_channels(port_channels, report, device_index)
+    if cables := load(data_dir / CABLES, CableRow, report):
+        check_cables(cables, report, device_index, lags)
 
     site_groups.report_unchecked(report)
     tenants.report_unchecked(report)
