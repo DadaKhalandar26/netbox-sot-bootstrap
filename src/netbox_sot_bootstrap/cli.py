@@ -37,7 +37,8 @@ def validate(
     report = validate_dataset(data_dir)
 
     for name, count in report.rows_checked.items():
-        unit = "files" if name.endswith("/") else "rows"  # a folder, such as device_types/
+        # A folder (device_types/) or a file pattern (29_config_context_*.json) counts files.
+        unit = "files" if name.endswith("/") or "*" in name else "rows"
         console.print(f"checked {name}: {count} {unit}")
 
     if report.issues:

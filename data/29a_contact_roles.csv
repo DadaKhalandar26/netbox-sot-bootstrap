@@ -1,0 +1,4 @@
+name,slug,description
+Technical Lead,tech-lead,Senior SME responsible for architecture and design decisions
+Operations Center (NOC),noc,"24x7 network monitoring, incident response and escalation"
+Facilities Manager,facilities-manager,"Responsible for power, cooling and facility infrastructure"
