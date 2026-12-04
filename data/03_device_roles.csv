@@ -11,3 +11,4 @@ Firewall,firewall,b71c1c,Perimeter and micro-segmentation firewall
 Wireless Controller,wlc,00bcd4,Centralised wireless LAN controller
 Wireless Access Point,wap,8bc34a,Enterprise 802.11ax access point
 PDU,pdu,37474f,Rack-mounted power distribution unit
+vSphere Host,vsphere-host,3f51b5,ESXi hypervisor host in a vSphere cluster

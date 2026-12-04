@@ -7,19 +7,22 @@ all together, so one run shows everything that needs fixing.
 
 Covered so far: tenants, site groups, regions, manufacturers, sites, locations, rack roles,
 rack types, racks, providers, circuit types, provider accounts, provider networks, circuits,
-VRFs, IPAM roles, VLAN groups, VLANs and prefixes. More files are added one at a time.
+VRFs, IPAM roles, VLAN groups, VLANs, prefixes, device roles, platforms, device types (YAML)
+and devices. More files are added one at a time.
 """
 
 from __future__ import annotations
 
 import csv
 import ipaddress
+import math
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
+import yaml
 from pydantic import BaseModel, ValidationError
 from pydantic_core import ErrorDetails
 
@@ -27,9 +30,14 @@ from netbox_sot_bootstrap.models import (
     COLOR_PATTERN,
     CircuitRow,
     CircuitTypeRow,
+    DeviceRoleRow,
+    DeviceRow,
+    DeviceTypeFile,
+    DeviceWithPlatformRow,
     IpamRoleRow,
     LocationRow,
     ManufacturerRow,
+    PlatformRow,
     PrefixRow,
     ProviderAccountRow,
     ProviderNetworkRow,
@@ -65,6 +73,11 @@ IPAM_ROLES = "12b_ipam_roles.csv"
 VLANS = "13_vlans.csv"
 CONTAINER_PREFIXES = "14_prefix_scoped.csv"
 SITE_PREFIXES = "15_prefixes_with_vlan.csv"
+DEVICE_ROLES = "03_device_roles.csv"
+PLATFORMS = "04_device_platforms.csv"
+DEVICE_TYPES = "device_types"  # a folder of YAML files, one per model
+RACKED_DEVICES = "16_devices_with_rack.csv"
+HOSTS = "17_devices_with_rack_position.csv"
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -278,7 +291,7 @@ def _check_ref(
     line: int,
     column: str,
     value: str,
-    defined: set[str] | None,
+    defined: Collection[str] | None,
     message: str,
 ) -> None:
     """Report ``value`` if it is set but not in ``defined``. ``None`` means "cannot check"."""
@@ -384,11 +397,38 @@ def check_locations(
     return every_key
 
 
-def check_rack_types(table: Table, report: Report, manufacturers: set[str] | None) -> set[str]:
+def _check_location(
+    report: Report,
+    table: Table,
+    line: int,
+    site: str,
+    location: str,
+    locations: set[tuple[str, str]] | None,
+) -> None:
+    """``location`` (if set) exists at ``site``. Call only when the site itself is known."""
+    if not location or locations is None or (site, location) in locations:
+        return
+    if any(name == location for _, name in locations):
+        message = f"location exists, but not at site {site!r}; it must be the same site"
+    else:
+        message = f"location is not defined in {LOCATIONS}"
+    report.error(table.name, line, "location", location, message)
+
+
+@dataclass(frozen=True)
+class RackInfo:
+    location: str
+    height: int | None  # rack units; None when the rack type is unknown
+
+
+def check_rack_types(
+    table: Table, report: Report, manufacturers: set[str] | None
+) -> dict[str, int | None]:
     """Each rack type's manufacturer exists; models and slugs are unique in the whole file.
 
     NetBox only needs a model to be unique per manufacturer, but racks name their type by
     model alone, so two manufacturers sharing a model name would make that reference ambiguous.
+    Returns ``{model: height in rack units}``.
     """
     models, slugs = FirstSeen(), FirstSeen()
 
@@ -400,7 +440,7 @@ def check_rack_types(table: Table, report: Report, manufacturers: set[str] | Non
         if row["slug"]:
             _claim_unique(report, table, line, slugs, (row["slug"],), "slug", "rack type slug")
 
-    return {row["model"] for _, row in table.rows if row["model"]}
+    return {row["model"]: _as_int(row["u_height"]) for _, row in table.rows if row["model"]}
 
 
 def check_racks(
@@ -410,29 +450,26 @@ def check_racks(
     locations: set[tuple[str, str]] | None,
     tenants: Lookup,
     rack_roles: set[str] | None,
-    rack_types: set[str] | None,
-) -> None:
+    rack_types: dict[str, int | None] | None,
+) -> dict[tuple[str, str], RackInfo]:
     """A rack's site, location (at that site), tenant, role and type all exist.
 
     Rack names must be unique per site: devices find their rack by site and rack name.
+    Returns ``{(site, rack name): RackInfo}``.
     """
-    location_names = {name for _, name in locations} if locations is not None else set()
     names = FirstSeen()
+    racks: dict[tuple[str, str], RackInfo] = {}
 
     for line, row in table.rows:
         site, name, location = row["site"], row["name"], row["location"]
-        site_known = sites is None or site in sites
         _check_ref(report, table, line, "site", site, sites, f"site is not defined in {SITES}")
-
         # If the site itself is unknown, the site error above already explains the row.
-        if location and site_known and locations is not None and (site, location) not in locations:
-            if location in location_names:
-                message = f"location exists, but not at site {site!r}; it must be the same site"
-            else:
-                message = f"location is not defined in {LOCATIONS}"
-            report.error(table.name, line, "location", location, message)
+        if sites is None or site in sites:
+            _check_location(report, table, line, site, location, locations)
 
         if site and name:
+            height = (rack_types or {}).get(row["rack_type"])
+            racks.setdefault((site, name), RackInfo(location, height))
             _claim_unique(
                 report, table, line, names, (site, name), "name", "rack name at this site"
             )
@@ -441,6 +478,8 @@ def check_racks(
         _check_ref(report, table, line, "role", row["role"], rack_roles, message)
         message = f"rack type is not defined in {RACK_TYPES}"
         _check_ref(report, table, line, "rack_type", row["rack_type"], rack_types, message)
+
+    return racks
 
 
 def check_provider_accounts(
@@ -719,6 +758,235 @@ def check_site_prefixes(
     _report_overlaps(table, report, parsed)
 
 
+# --- devices ---------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DeviceTypeInfo:
+    u_height: float
+    full_depth: bool
+    interfaces: frozenset[str]  # for the cable and port-channel checks that come later
+
+
+def _scalar(value: object) -> str:
+    """A value worth showing in a report: scalars only, never a whole mapping or list."""
+    return str(value) if isinstance(value, str | int | float | bool) else ""
+
+
+def load_device_types(
+    folder: Path, report: Report, manufacturers: set[str] | None
+) -> dict[tuple[str, str], DeviceTypeInfo] | None:
+    """Read and check every YAML file under ``data/device_types/``.
+
+    Each file matches :class:`~netbox_sot_bootstrap.models.DeviceTypeFile`; its manufacturer
+    exists; model and slug are unique per manufacturer (NetBox's rule; devices name both);
+    interface names are unique within the file. Returns ``{(manufacturer, model): info}``,
+    or ``None`` when the folder is missing.
+    """
+    label = f"{folder.name}/"
+    if not folder.is_dir():
+        report.error(label, 0, "", "", "folder not found")
+        return None
+
+    paths = sorted(p for p in folder.rglob("*") if p.suffix in {".yaml", ".yml"})
+    first_model: dict[tuple[str, str], str] = {}
+    first_slug: dict[tuple[str, str], str] = {}
+    found: dict[tuple[str, str], DeviceTypeInfo] = {}
+
+    for path in paths:
+        name = path.relative_to(folder.parent).as_posix()
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+        except yaml.YAMLError as exc:
+            mark = getattr(exc, "problem_mark", None)
+            line = mark.line + 1 if mark is not None else 0
+            problem = getattr(exc, "problem", None) or "cannot be parsed"
+            report.error(name, line, "", "", f"not valid YAML: {problem}")
+            continue
+        if not isinstance(data, dict):
+            report.error(name, 0, "", "", "must be a YAML mapping of keys to values")
+            continue
+        try:
+            device_type = DeviceTypeFile.model_validate(data)
+        except ValidationError as exc:
+            for error in exc.errors():
+                column = ".".join(str(part) for part in error["loc"])
+                if error["type"] == "missing":
+                    report.error(name, 0, column, "", "is required")
+                else:
+                    report.error(name, 0, column, _scalar(error["input"]), _describe(error))
+            continue
+
+        maker, model = device_type.manufacturer, device_type.model
+        if manufacturers is not None and maker not in manufacturers:
+            message = f"manufacturer is not defined in {MANUFACTURERS}"
+            report.error(name, 0, "manufacturer", maker, message)
+        for key, first, column, what in (
+            ((maker, model), first_model, "model", "device type model for this manufacturer"),
+            ((maker, device_type.slug), first_slug, "slug", "device type slug"),
+        ):
+            if key in first:
+                report.error(
+                    name, 0, column, key[1], f"duplicate {what}, first used in {first[key]}"
+                )
+            else:
+                first[key] = name
+        seen: dict[str, int] = {}
+        for index, interface in enumerate(device_type.interfaces):
+            earlier = seen.setdefault(interface.name, index)
+            if earlier != index:
+                column = f"interfaces.{index}.name"
+                message = f"duplicate interface name, first used at interfaces.{earlier}"
+                report.error(name, 0, column, interface.name, message)
+        found.setdefault(
+            (maker, model),
+            DeviceTypeInfo(
+                device_type.u_height,
+                device_type.is_full_depth,
+                frozenset(i.name for i in device_type.interfaces),
+            ),
+        )
+
+    report.rows_checked[label] = len(paths)
+    return found
+
+
+def check_platforms(table: Table, report: Report, manufacturers: set[str] | None) -> dict[str, str]:
+    """Names and slugs are unique; a platform's manufacturer (optional) exists.
+
+    Returns ``{platform: manufacturer}`` (``""`` when the platform is not tied to one).
+    """
+    check_tree(table, report, "platform")
+    for line, row in table.rows:
+        message = f"manufacturer is not defined in {MANUFACTURERS}"
+        _check_ref(report, table, line, "manufacturer", row["manufacturer"], manufacturers, message)
+    return {row["name"]: row["manufacturer"] for _, row in table.rows if row["name"]}
+
+
+@dataclass
+class DeviceContext:
+    """What device rows are checked against. One context is shared by every device file, so
+    names and rack units are unique across files, not just within one.
+    """
+
+    sites: set[str] | None
+    locations: set[tuple[str, str]] | None
+    racks: dict[tuple[str, str], RackInfo] | None
+    tenants: Lookup
+    roles: set[str] | None
+    manufacturers: set[str] | None
+    device_types: dict[tuple[str, str], DeviceTypeInfo] | None
+    platforms: dict[str, str] | None
+    names: dict[str, tuple[str, int]] = field(default_factory=dict)  # name -> (file, line)
+    units: dict[tuple[str, str, int, str], str] = field(default_factory=dict)  # -> device
+
+
+def _check_placement(
+    report: Report,
+    table: Table,
+    line: int,
+    row: dict[str, str],
+    ctx: DeviceContext,
+    device_type: DeviceTypeInfo | None,
+) -> None:
+    """The rack is at the device's site and location, and the device fits in free units."""
+    name, site, location = row["name"], row["site"], row["location"]
+    rack, face, position = row["rack"], row["face"], _as_int(row["position"])
+
+    if row["position"] and not rack:
+        report.error(table.name, line, "position", row["position"], "a rack position needs a rack")
+        return
+    if face and not rack:
+        report.error(table.name, line, "face", face, "a rack face needs a rack")
+        return
+    if row["position"] and not face:
+        report.error(table.name, line, "face", "", "a rack position needs a face (front or rear)")
+        return
+    if not rack or ctx.racks is None:
+        return
+
+    info = ctx.racks.get((site, rack))
+    if info is None:
+        if any(rack_name == rack for _, rack_name in ctx.racks):
+            message = f"rack exists, but not at site {site!r}; it must be the same site"
+        else:
+            message = f"rack is not defined in {RACKS}"
+        report.error(table.name, line, "rack", rack, message)
+        return
+    if location and info.location and location != info.location:
+        message = f"rack {rack!r} is in location {info.location!r}, not {location!r}"
+        report.error(table.name, line, "location", location, message)
+    if position is None or device_type is None or face not in {"front", "rear"}:
+        return
+
+    if device_type.u_height == 0:
+        message = "a 0U device type cannot have a rack position"
+        report.error(table.name, line, "position", row["position"], message)
+        return
+    top = position + math.ceil(device_type.u_height) - 1
+    if info.height is not None and top > info.height:
+        message = f"needs U{position} to U{top}, but rack {rack!r} is only {info.height}U"
+        report.error(table.name, line, "position", row["position"], message)
+        return
+
+    # A full-depth device blocks the same units on both faces of the rack.
+    faces = ("front", "rear") if device_type.full_depth else (face,)
+    wanted = [(site, rack, unit, f) for unit in range(position, top + 1) for f in faces]
+    for key in wanted:
+        if holder := ctx.units.get(key):
+            message = f"U{key[2]} ({key[3]}) of rack {rack!r} is already taken by {holder!r}"
+            report.error(table.name, line, "position", row["position"], message)
+            return
+    for key in wanted:
+        ctx.units[key] = name
+
+
+def check_devices(table: Table, report: Report, ctx: DeviceContext) -> None:
+    """A device's site, location, rack, tenant, role, type and platform exist and agree.
+
+    Device names are unique across every device file: cables point at devices by name.
+    """
+    for line, row in table.rows:
+        name, site, maker, model = row["name"], row["site"], row["manufacturer"], row["device_type"]
+        _check_ref(report, table, line, "site", site, ctx.sites, f"site is not defined in {SITES}")
+        site_known = ctx.sites is None or site in ctx.sites
+        if site_known:
+            _check_location(report, table, line, site, row["location"], ctx.locations)
+        ctx.tenants.check(report, table.name, line, "tenant", row["tenant"])
+        message = f"device role is not defined in {DEVICE_ROLES}"
+        _check_ref(report, table, line, "role", row["role"], ctx.roles, message)
+        message = f"manufacturer is not defined in {MANUFACTURERS}"
+        _check_ref(report, table, line, "manufacturer", maker, ctx.manufacturers, message)
+
+        # If the manufacturer is unknown, its error above already explains the device type.
+        device_type = None
+        maker_known = ctx.manufacturers is None or maker in ctx.manufacturers
+        if ctx.device_types is not None and model and maker and maker_known:
+            device_type = ctx.device_types.get((maker, model))
+            if device_type is None:
+                message = f"device type is not defined in {DEVICE_TYPES}/{maker}/"
+                report.error(table.name, line, "device_type", model, message)
+
+        platform = row.get("platform", "")
+        if platform and ctx.platforms is not None:
+            if platform not in ctx.platforms:
+                message = f"platform is not defined in {PLATFORMS}"
+                report.error(table.name, line, "platform", platform, message)
+            elif (owner := ctx.platforms[platform]) and maker and owner != maker:
+                message = f"platform is for manufacturer {owner!r}, not {maker!r}"
+                report.error(table.name, line, "platform", platform, message)
+
+        if name:
+            first = ctx.names.setdefault(name, (table.name, line))
+            if first != (table.name, line):
+                where = f"line {first[1]}" if first[0] == table.name else f"{first[0]}:{first[1]}"
+                message = f"duplicate device name, first used on {where}"
+                report.error(table.name, line, "name", name, message)
+
+        if site_known:
+            _check_placement(report, table, line, row, ctx, device_type)
+
+
 def validate_dataset(data_dir: Path) -> Report:
     """Check ``data_dir`` and return every problem found. Never raises on bad data."""
     report = Report()
@@ -732,7 +1000,10 @@ def validate_dataset(data_dir: Path) -> Report:
     site_names: set[str] | None = None
     location_keys: set[tuple[str, str]] | None = None
     rack_role_names: set[str] | None = None
-    rack_type_models: set[str] | None = None
+    rack_type_models: dict[str, int | None] | None = None
+    rack_info: dict[tuple[str, str], RackInfo] | None = None
+    device_role_names: set[str] | None = None
+    platform_makers: dict[str, str] | None = None
     provider_names: set[str] | None = None
     circuit_type_names: set[str] | None = None
     account_keys: set[tuple[str, str]] | None = None
@@ -746,6 +1017,11 @@ def validate_dataset(data_dir: Path) -> Report:
         region_names = check_tree(regions, report, "region")
     if manufacturers := load(data_dir / MANUFACTURERS, ManufacturerRow, report):
         manufacturer_names = check_tree(manufacturers, report, "manufacturer")
+    if device_roles := load(data_dir / DEVICE_ROLES, DeviceRoleRow, report):
+        device_role_names = check_tree(device_roles, report, "device role")
+    if platforms := load(data_dir / PLATFORMS, PlatformRow, report):
+        platform_makers = check_platforms(platforms, report, manufacturer_names)
+    device_types = load_device_types(data_dir / DEVICE_TYPES, report, manufacturer_names)
     if sites := load(data_dir / SITES, SiteRow, report):
         site_names = check_sites(sites, report, region_names, site_groups, tenants)
     if groups := load(data_dir / VLAN_GROUPS, VlanGroupRow, report):
@@ -757,7 +1033,7 @@ def validate_dataset(data_dir: Path) -> Report:
     if rack_types := load(data_dir / RACK_TYPES, RackTypeRow, report):
         rack_type_models = check_rack_types(rack_types, report, manufacturer_names)
     if racks := load(data_dir / RACKS, RackRow, report):
-        check_racks(
+        rack_info = check_racks(
             racks, report, site_names, location_keys, tenants, rack_role_names, rack_type_models
         )
     if providers := load(data_dir / PROVIDERS, ProviderRow, report):
@@ -782,6 +1058,21 @@ def validate_dataset(data_dir: Path) -> Report:
         check_site_prefixes(
             prefixes, report, vrf_names, site_names, vlan_groups, vlan_ids, containers
         )
+
+    devices = DeviceContext(
+        sites=site_names,
+        locations=location_keys,
+        racks=rack_info,
+        tenants=tenants,
+        roles=device_role_names,
+        manufacturers=manufacturer_names,
+        device_types=device_types,
+        platforms=platform_makers,
+    )
+    if racked := load(data_dir / RACKED_DEVICES, DeviceWithPlatformRow, report):
+        check_devices(racked, report, devices)
+    if hosts := load(data_dir / HOSTS, DeviceRow, report):
+        check_devices(hosts, report, devices)
 
     site_groups.report_unchecked(report)
     tenants.report_unchecked(report)
