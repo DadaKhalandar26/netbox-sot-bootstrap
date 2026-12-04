@@ -6,6 +6,10 @@ services:
   netbox:
     ports:
       - "8000:8080"
+    healthcheck:
+      # A fresh database runs every migration first, which takes longer than netbox-docker's
+      # 90 s on a CI runner. Failed checks in this window do not count; healthy ends it early.
+      start_period: 600s
     environment:
       SKIP_SUPERUSER: "false"
       SUPERUSER_NAME: admin
