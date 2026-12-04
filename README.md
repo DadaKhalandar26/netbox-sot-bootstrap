@@ -4,7 +4,7 @@ Load a complete, synthetic global-enterprise NetBox Source of Truth from version
 CSV files. The data is validated before anything touches the API, and every re-run is idempotent.
 
 > **Status: work in progress.** The dataset is complete. The offline validator covers every
-> file up to and including VLANs and prefixes (`00_` → `15_`); the remaining files and the loader are next
+> file up to and including devices (`00_` → `17_`); the remaining files and the loader are next
 > (see [Roadmap](#roadmap)). This is a lab project;
 > nothing here runs in production.
 
@@ -37,7 +37,8 @@ A fictional enterprise, sized to behave like a real one.
 | Tenants / site groups | 1 / 3 | `00_tenants.csv`, `00_site_groups.csv` |
 | Regions (continent → country → state → city) | 148 | `01_regions.csv` |
 | Sites (DC / HQ / branch) | 59 | `05_sites.csv` |
-| Manufacturers | 5 | `02_manufacturers.csv` |
+| Manufacturers / device roles / platforms | 6 / 13 / 6 | `02_…`, `03_…`, `04_…` |
+| Device types (NetBox devicetype-library YAML) | 13 | `device_types/<Maker>/<model>.yaml` |
 | Locations (halls, MDFs, IDFs, floors) | 252 | `07_locations.csv` |
 | Rack roles / rack types | 4 / 4 | `07a_rack_roles.csv`, `07b_rack_types.csv` |
 | Racks | 264 | `08_racks.csv` |
@@ -56,7 +57,13 @@ The `NN_` prefix *is* the load order: each file only references objects from low
 A letter after the number (`07a_`, `07b_`) slots a file in between two numbers without
 renumbering the rest; sorted by name, `07_` < `07a_` < `07b_` < `08_`.
 
-**Known gap:** the files from `16_` onward still reference objects that `data/` does not
+Device types are one YAML file per model in the community
+[devicetype-library](https://github.com/netbox-community/devicetype-library) format, so a
+library file can be dropped in as is. They depend only on manufacturers and load right after
+`02_`. Their heights and depths drive the rack checks; their interface lists will drive the
+cable and port-channel checks.
+
+**Known gap:** the files from `18_` onward still reference objects that `data/` does not
 define yet, such as contacts and contact roles. Circuits have no terminations yet, so they are
 not tied to a site.
 
@@ -81,7 +88,8 @@ What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `02_manufact
 `05_sites`, `07_locations`, `07a_rack_roles`, `07b_rack_types`, `08_racks`, `09_providers`,
 `09a_circuit_types`, `10_provider_accounts`, `11_provider_networks`, `12_circuits`,
 `06_vlan_groups`, `12a_vrfs`, `12b_ipam_roles`, `13_vlans`, `14_prefix_scoped`,
-`15_prefixes_with_vlan`):
+`15_prefixes_with_vlan`, `03_device_roles`, `04_device_platforms`, `device_types/`,
+`16_devices_with_rack`, `17_devices_with_rack_position`):
 
 | Check | Example error |
 |---|---|
@@ -99,6 +107,9 @@ What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `02_manufact
 | VLANs: VID 1–4094, unique per group; group and role exist; one VLAN group per site | `duplicate VID in this VLAN group…` |
 | Prefixes: a real network (no host bits), unique per VRF, no overlaps; VRF exists | `has host bits set; the network is 10.0.9.0/24` |
 | A site prefix sits inside a **container** of the same VRF, and its VLAN is in **its site's** VLAN group | `VLAN 110 is not defined in 'BO1-VLANS', the VLAN group of site …` |
+| Device types: valid YAML, height in ½U steps, manufacturer exists, model unique per manufacturer, interface names unique | `duplicate interface name, first used at interfaces.0` |
+| A device's role, type (for its manufacturer), platform (same manufacturer), site, location and rack exist and agree; names unique across all device files | `rack 'RK-01' is in location 'Room A', not 'Floor 01'` |
+| A racked device fits below the top of its rack and shares no unit with another device (full-depth devices block both faces) | `U5 (rear) of rack 'RK-02' is already taken by 'SPINE-01'` |
 | Only one tenants / site groups file | `more than one tenant file; keep only one` |
 
 Design choices:
@@ -166,7 +177,8 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] Validator covers racks: rack roles and rack types defined, Panduit added to manufacturers
 - [x] Validator covers circuits: circuit types defined; 4 providers and their accounts added
 - [x] Validator covers VLANs and prefixes: VRFs and roles defined; prefixes name their site
-- [ ] Extend the validator to the remaining files (`16_` → `30_`), defining what each one references
+- [x] Validator covers devices: device types as YAML, rack fit and unit clashes checked
+- [ ] Extend the validator to the remaining files (`18_` → `30_`), defining what each one references
 - [ ] Idempotent loader: ensure/upsert, dry-run (`plan`) mode, per-file change summary
 - [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
 - [ ] CLI: `validate` · `plan` · `apply`

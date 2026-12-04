@@ -79,6 +79,15 @@ def _check_network(value: str) -> str:
 
 Network = Annotated[str, AfterValidator(_check_network)]
 
+# Devices. Device and interface names are capped at 64 characters in NetBox.
+DeviceName = Annotated[str, StringConstraints(min_length=1, max_length=64)]
+DeviceStatus = Literal[
+    "offline", "active", "planned", "staged", "failed", "inventory", "decommissioning"
+]
+RackFace = Literal["front", "rear"]
+RackUnit = Annotated[int, Field(ge=1, le=100)]  # the lowest unit a device occupies
+DeviceHeight = Annotated[float, Field(ge=0, le=100, multiple_of=0.5)]  # 0 = not rack-mounted
+
 
 class Row(BaseModel):
     """Base for every row model: blank cells mean "not set"."""
@@ -252,3 +261,65 @@ class PrefixRow(Row):
 class SitePrefixRow(PrefixRow):
     site: Name | None = None
     vlan: VlanId | None = None  # a VID in the site's VLAN group, not a VLAN name
+
+
+class DeviceRoleRow(Row):
+    name: Name
+    slug: Slug
+    color: Color
+    description: Description | None = None
+
+
+class PlatformRow(Row):
+    name: Name
+    slug: Slug
+    manufacturer: Name | None = None
+    description: Description | None = None
+
+
+class DeviceRow(Row):
+    # Cables and port channels point at devices by name, so the dataset requires one.
+    name: DeviceName
+    role: Name
+    device_type: Name  # the device type's model, made by `manufacturer`
+    manufacturer: Name
+    site: Name
+    status: DeviceStatus
+    location: Name | None = None
+    rack: Name | None = None
+    position: RackUnit | None = None
+    face: RackFace | None = None
+    tenant: Name | None = None
+    description: Description | None = None
+
+
+class DeviceWithPlatformRow(DeviceRow):
+    platform: Name | None = None
+
+
+# --- device types: YAML files in the NetBox devicetype-library format -------------------------
+
+
+class InterfaceTemplate(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    name: DeviceName
+    type: Annotated[str, StringConstraints(min_length=1, max_length=50)]
+
+
+class DeviceTypeFile(BaseModel):
+    """One ``data/device_types/<manufacturer>/<model>.yaml`` file.
+
+    Only the fields the dataset relies on are modelled; the library's other keys (console
+    ports, power ports, images, ...) are allowed and ignored here.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    manufacturer: Name
+    model: Name
+    slug: Slug
+    u_height: DeviceHeight
+    part_number: Annotated[str, StringConstraints(max_length=50)] | None = None
+    is_full_depth: bool = True  # NetBox's default: the device blocks both rack faces
+    interfaces: list[InterfaceTemplate] = Field(default_factory=list)

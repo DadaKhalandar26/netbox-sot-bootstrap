@@ -45,7 +45,7 @@ GOOD_LOCATIONS = [
     "Room A,FR-PAR-DC1,Floor 01,room-a-dc1,active,,",
     "Floor 01,FR-PAR-BO1,,floor-01-bo1,active,,",  # same name, other site: allowed
 ]
-GOOD_MANUFACTURERS = ["APC,apc,", "Panduit,panduit,"]
+GOOD_MANUFACTURERS = ["APC,apc,", "Panduit,panduit,", "Cisco,cisco,", "HPE,hpe,"]
 GOOD_RACK_ROLES = ["Compute,compute,2196f3,", "Core Networking,core-networking,aa1409,"]
 GOOD_RACK_TYPES = [
     "APC,NetShelter SX,netshelter-sx,4-post-cabinet,19,42,",
@@ -89,6 +89,46 @@ GOOD_SITE_PREFIXES = [
     "172.16.1.0/24,GUEST,active,FR-PAR-BO1,,",  # no VLAN: allowed
 ]
 
+DEVICE_ROLES_HEADER = "name,slug,color,description"
+PLATFORMS_HEADER = "name,slug,manufacturer,description"
+DEVICES_HEADER = (
+    "name,role,description,device_type,manufacturer,site,location,rack,status,platform,tenant,"
+    "position,face"
+)
+HOSTS_HEADER = (
+    "name,role,description,device_type,manufacturer,site,location,rack,status,tenant,position,face"
+)
+GOOD_DEVICE_ROLES = ["Leaf Switch,leaf-switch,009688,", "Server,server,2196f3,", "AP,ap,8bc34a,"]
+GOOD_PLATFORMS = ["NX-OS,nx-os,Cisco,", "Linux,linux,,"]  # a platform's manufacturer is optional
+# Device type files: {path under device_types/: YAML text}.
+GOOD_DEVICE_TYPES = {
+    "Cisco/leaf.yaml": (
+        "manufacturer: Cisco\nmodel: Nexus 93180YC-FX\nslug: cisco-n9k-c93180yc-fx\n"
+        "u_height: 1\nis_full_depth: false\npart_number: N9K-C93180YC-FX\n"
+        "interfaces:\n  - {name: Ethernet1/1, type: 25gbase-x-sfp28}\n"
+        "  - {name: Ethernet1/2, type: 25gbase-x-sfp28}\n"
+        "console-ports:\n  - {name: console, type: rj-45}\n"  # library keys we do not model
+    ),
+    "Cisco/spine.yaml": (
+        "manufacturer: Cisco\nmodel: Nexus 9508\nslug: cisco-n9k-c9508\nu_height: 13\n"
+        "is_full_depth: true\n"
+    ),
+    "Cisco/ap.yaml": "manufacturer: Cisco\nmodel: Catalyst 9130AXI-E\nslug: c9130\nu_height: 0\n",
+    "HPE/dl380.yaml": (
+        "manufacturer: HPE\nmodel: ProLiant DL380 Gen10\nslug: hpe-dl380-gen10\nu_height: 2\n"
+    ),  # is_full_depth defaults to true, as in NetBox
+}
+GOOD_DEVICES = [
+    "LEAF-01,Leaf Switch,,Nexus 93180YC-FX,Cisco,FR-PAR-DC1,Room A,RK-01,active,NX-OS,,40,front",
+    # Half depth: another device may use the same unit on the other face.
+    "LEAF-02,Leaf Switch,,Nexus 93180YC-FX,Cisco,FR-PAR-DC1,Room A,RK-01,active,NX-OS,,40,rear",
+    # 13U and full depth: U1 to U13 of RK-02, both faces.
+    "SPINE-01,Leaf Switch,,Nexus 9508,Cisco,FR-PAR-DC1,Floor 01,RK-02,active,NX-OS,,1,front",
+    # Not racked: rack, position and face all blank.
+    "AP-01,AP,,Catalyst 9130AXI-E,Cisco,FR-PAR-BO1,Floor 01,,active,,,,",
+]
+GOOD_HOSTS = ["ESX-01,Server,,ProLiant DL380 Gen10,HPE,FR-PAR-DC1,Room A,RK-01,active,,1,front"]
+
 # Files that point at sites, emptied by tests that shrink 05_sites.csv.
 SITE_DEPENDENT = {
     "07_locations.csv": LOCATIONS_HEADER,
@@ -96,6 +136,8 @@ SITE_DEPENDENT = {
     "06_vlan_groups.csv": VLAN_GROUPS_HEADER,
     "13_vlans.csv": VLANS_HEADER,
     "15_prefixes_with_vlan.csv": SITE_PREFIXES_HEADER,
+    "16_devices_with_rack.csv": DEVICES_HEADER,
+    "17_devices_with_rack_position.csv": HOSTS_HEADER,
 }
 
 
@@ -129,7 +171,19 @@ def dataset(tmp_path: Path) -> Path:
     write(tmp_path, "13_vlans.csv", VLANS_HEADER, GOOD_VLANS)
     write(tmp_path, "14_prefix_scoped.csv", CONTAINERS_HEADER, GOOD_CONTAINERS)
     write(tmp_path, "15_prefixes_with_vlan.csv", SITE_PREFIXES_HEADER, GOOD_SITE_PREFIXES)
+    write(tmp_path, "03_device_roles.csv", DEVICE_ROLES_HEADER, GOOD_DEVICE_ROLES)
+    write(tmp_path, "04_device_platforms.csv", PLATFORMS_HEADER, GOOD_PLATFORMS)
+    for path, text in GOOD_DEVICE_TYPES.items():
+        write_device_type(tmp_path, path, text)
+    write(tmp_path, "16_devices_with_rack.csv", DEVICES_HEADER, GOOD_DEVICES)
+    write(tmp_path, "17_devices_with_rack_position.csv", HOSTS_HEADER, GOOD_HOSTS)
     return tmp_path
+
+
+def write_device_type(folder: Path, path: str, text: str) -> None:
+    target = folder / "device_types" / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
 
 
 def only_error(data_dir: Path) -> Issue:
@@ -146,7 +200,10 @@ def test_good_dataset_is_clean(dataset: Path) -> None:
     assert report.issues == []
     assert report.rows_checked == {
         "01_regions.csv": 3,
-        "02_manufacturers.csv": 2,
+        "02_manufacturers.csv": 4,
+        "03_device_roles.csv": 3,
+        "04_device_platforms.csv": 2,
+        "device_types/": 4,
         "05_sites.csv": 2,
         "07_locations.csv": 3,
         "07a_rack_roles.csv": 2,
@@ -163,6 +220,8 @@ def test_good_dataset_is_clean(dataset: Path) -> None:
         "13_vlans.csv": 3,
         "14_prefix_scoped.csv": 3,
         "15_prefixes_with_vlan.csv": 4,
+        "16_devices_with_rack.csv": 4,
+        "17_devices_with_rack_position.csv": 1,
     }
 
 
@@ -273,8 +332,8 @@ def test_missing_regions_file_does_not_cascade(dataset: Path) -> None:
 
 
 def test_location_site_not_defined(dataset: Path) -> None:
+    clear_site_dependents(dataset)
     write(dataset, "07_locations.csv", LOCATIONS_HEADER, ["Floor 01,NOPE,,floor-01,active,,"])
-    write(dataset, "08_racks.csv", RACKS_HEADER, [])
     error = only_error(dataset)
     assert (error.column, error.value) == ("site", "NOPE")
 
@@ -367,7 +426,7 @@ def test_duplicate_manufacturer_slug(dataset: Path) -> None:
     error = only_error(dataset)
     assert (error.file, error.line, error.message) == (
         "02_manufacturers.csv",
-        4,
+        6,
         "duplicate manufacturer slug, first used on line 2",
     )
 
@@ -873,6 +932,316 @@ def test_missing_ipam_definitions_do_not_cascade(dataset: Path, missing: str) ->
     assert (error.file, error.message) == (missing, "file not found")
 
 
+# --- device types (YAML) --------------------------------------------------------------------
+
+
+def device_type_errors(dataset: Path) -> list[Issue]:
+    return [e for e in validate_dataset(dataset).errors if e.file.startswith("device_types/")]
+
+
+def test_device_type_not_valid_yaml(dataset: Path) -> None:
+    write_device_type(dataset, "Cisco/bad.yaml", "manufacturer: Cisco\nmodel: [unclosed\n")
+    error = only_error(dataset)
+    assert error.file == "device_types/Cisco/bad.yaml"
+    assert error.line > 0
+    assert error.message.startswith("not valid YAML")
+
+
+def test_device_type_must_be_a_mapping(dataset: Path) -> None:
+    write_device_type(dataset, "Cisco/list.yaml", "- just\n- a list\n")
+    assert only_error(dataset).message == "must be a YAML mapping of keys to values"
+
+
+def test_device_type_u_height_is_required(dataset: Path) -> None:
+    write_device_type(dataset, "Cisco/x.yaml", "manufacturer: Cisco\nmodel: X\nslug: x\n")
+    error = only_error(dataset)
+    assert (error.file, error.column, error.message) == (
+        "device_types/Cisco/x.yaml",
+        "u_height",
+        "is required",
+    )
+
+
+def test_device_type_u_height_in_half_units(dataset: Path) -> None:
+    write_device_type(
+        dataset, "Cisco/x.yaml", "manufacturer: Cisco\nmodel: X\nslug: x\nu_height: 1.3\n"
+    )
+    error = only_error(dataset)
+    assert (error.column, error.value) == ("u_height", "1.3")
+    assert "multiple of 0.5" in error.message
+
+
+def test_device_type_manufacturer_not_defined(dataset: Path) -> None:
+    text = "manufacturer: Arista\nmodel: DCS-7050SX\nslug: dcs-7050sx\nu_height: 1\n"
+    write_device_type(dataset, "Arista/7050.yaml", text)
+    error = only_error(dataset)
+    assert (error.column, error.value, error.message) == (
+        "manufacturer",
+        "Arista",
+        "manufacturer is not defined in 02_manufacturers.csv",
+    )
+
+
+def test_duplicate_device_type_model(dataset: Path) -> None:
+    text = "manufacturer: Cisco\nmodel: Nexus 9508\nslug: other-slug\nu_height: 13\n"
+    write_device_type(dataset, "Cisco/spine-copy.yaml", text)
+    error = only_error(dataset)
+    assert error.file == "device_types/Cisco/spine.yaml"  # files are read in name order
+    assert error.message == (
+        "duplicate device type model for this manufacturer, "
+        "first used in device_types/Cisco/spine-copy.yaml"
+    )
+
+
+def test_duplicate_interface_name_in_a_device_type(dataset: Path) -> None:
+    text = (
+        "manufacturer: Cisco\nmodel: X\nslug: x\nu_height: 1\ninterfaces:\n"
+        "  - {name: Eth1, type: 1000base-t}\n  - {name: Eth1, type: 1000base-t}\n"
+    )
+    write_device_type(dataset, "Cisco/x.yaml", text)
+    error = only_error(dataset)
+    assert (error.column, error.value) == ("interfaces.1.name", "Eth1")
+    assert error.message == "duplicate interface name, first used at interfaces.0"
+
+
+def test_missing_device_types_folder_is_one_error(dataset: Path) -> None:
+    for path in GOOD_DEVICE_TYPES:
+        (dataset / "device_types" / path).unlink()
+    for maker in ("Cisco", "HPE"):
+        (dataset / "device_types" / maker).rmdir()
+    (dataset / "device_types").rmdir()
+    error = only_error(dataset)
+    assert (error.file, error.message) == ("device_types/", "folder not found")
+
+
+# --- device roles and platforms -------------------------------------------------------------
+
+
+def test_platform_manufacturer_not_defined(dataset: Path) -> None:
+    write(
+        dataset, "04_device_platforms.csv", PLATFORMS_HEADER, [*GOOD_PLATFORMS, "EOS,eos,Arista,"]
+    )
+    error = only_error(dataset)
+    assert (error.file, error.column, error.value) == (
+        "04_device_platforms.csv",
+        "manufacturer",
+        "Arista",
+    )
+
+
+def test_device_role_colour(dataset: Path) -> None:
+    extra = "Router,router,red,"
+    write(dataset, "03_device_roles.csv", DEVICE_ROLES_HEADER, [*GOOD_DEVICE_ROLES, extra])
+    error = only_error(dataset)
+    assert (error.file, error.column) == ("03_device_roles.csv", "color")
+
+
+@pytest.mark.parametrize("missing", ["03_device_roles.csv", "04_device_platforms.csv"])
+def test_missing_device_definitions_do_not_cascade(dataset: Path, missing: str) -> None:
+    (dataset / missing).unlink()
+    error = only_error(dataset)
+    assert (error.file, error.message) == (missing, "file not found")
+
+
+# --- devices --------------------------------------------------------------------------------
+
+
+def write_devices(dataset: Path, *extra: str) -> None:
+    write(dataset, "16_devices_with_rack.csv", DEVICES_HEADER, [*GOOD_DEVICES, *extra])
+
+
+def device(
+    name: str = "NEW-01",
+    role: str = "Leaf Switch",
+    device_type: str = "Nexus 93180YC-FX",
+    maker: str = "Cisco",
+    site: str = "FR-PAR-DC1",
+    location: str = "",
+    rack: str = "",
+    status: str = "active",
+    platform: str = "",
+    position: str = "",
+    face: str = "",
+) -> str:
+    """One 16_devices_with_rack.csv row; by default an unracked leaf at FR-PAR-DC1."""
+    return (
+        f"{name},{role},,{device_type},{maker},{site},{location},{rack},{status},{platform},,"
+        f"{position},{face}"
+    )
+
+
+def test_device_status_uses_netbox_device_choices(dataset: Path) -> None:
+    write_devices(dataset, device(status="retired"))
+    error = only_error(dataset)
+    assert (error.file, error.line, error.column) == ("16_devices_with_rack.csv", 6, "status")
+    assert "'decommissioning'" in error.message
+
+
+def test_device_role_not_defined(dataset: Path) -> None:
+    write_devices(dataset, device(role="Router"))
+    error = only_error(dataset)
+    assert (error.column, error.message) == (
+        "role",
+        "device role is not defined in 03_device_roles.csv",
+    )
+
+
+def test_device_type_not_defined(dataset: Path) -> None:
+    write_devices(dataset, device(device_type="Nexus 9999"))
+    error = only_error(dataset)
+    assert (error.column, error.value, error.message) == (
+        "device_type",
+        "Nexus 9999",
+        "device type is not defined in device_types/Cisco/",
+    )
+
+
+def test_device_type_belongs_to_its_manufacturer(dataset: Path) -> None:
+    write_devices(dataset, device(device_type="Nexus 9508", maker="HPE"))
+    error = only_error(dataset)
+    assert (error.column, error.message) == (
+        "device_type",
+        "device type is not defined in device_types/HPE/",
+    )
+
+
+def test_device_manufacturer_not_defined_is_one_error(dataset: Path) -> None:
+    write_devices(dataset, device(device_type="DCS-7050SX", maker="Arista"))
+    error = only_error(dataset)  # the device type is not reported as well
+    assert (error.column, error.value) == ("manufacturer", "Arista")
+
+
+def test_device_platform_not_defined(dataset: Path) -> None:
+    write_devices(dataset, device(platform="IOS-XR"))
+    assert only_error(dataset).message == "platform is not defined in 04_device_platforms.csv"
+
+
+def test_device_platform_must_match_its_manufacturer(dataset: Path) -> None:
+    write_devices(
+        dataset, device(device_type="ProLiant DL380 Gen10", maker="HPE", platform="NX-OS")
+    )
+    assert only_error(dataset).message == "platform is for manufacturer 'Cisco', not 'HPE'"
+
+
+def test_platform_without_manufacturer_fits_any_device(dataset: Path) -> None:
+    write_devices(
+        dataset, device(device_type="ProLiant DL380 Gen10", maker="HPE", platform="Linux")
+    )
+    assert validate_dataset(dataset).issues == []
+
+
+def test_device_location_must_be_at_its_site(dataset: Path) -> None:
+    write_devices(dataset, device(site="FR-PAR-BO1", location="Room A"))
+    assert "not at site 'FR-PAR-BO1'" in only_error(dataset).message
+
+
+def test_duplicate_device_name_in_one_file(dataset: Path) -> None:
+    write_devices(dataset, device(name="LEAF-01"))
+    error = only_error(dataset)
+    assert (error.line, error.message) == (6, "duplicate device name, first used on line 2")
+
+
+def test_device_names_are_unique_across_files(dataset: Path) -> None:
+    host = "LEAF-01,Server,,ProLiant DL380 Gen10,HPE,FR-PAR-DC1,,,active,,,"
+    write(dataset, "17_devices_with_rack_position.csv", HOSTS_HEADER, [host])
+    error = only_error(dataset)
+    assert (error.file, error.message) == (
+        "17_devices_with_rack_position.csv",
+        "duplicate device name, first used on 16_devices_with_rack.csv:2",
+    )
+
+
+# --- rack placement -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("row", "column", "message"),
+    [
+        (device(position="5", face="front"), "position", "a rack position needs a rack"),
+        (device(face="front"), "face", "a rack face needs a rack"),
+        (
+            device(rack="RK-01", position="5"),
+            "face",
+            "a rack position needs a face (front or rear)",
+        ),
+    ],
+)
+def test_rack_position_and_face_need_each_other(
+    dataset: Path, row: str, column: str, message: str
+) -> None:
+    write_devices(dataset, row)
+    error = only_error(dataset)
+    assert (error.column, error.message) == (column, message)
+
+
+def test_device_rack_not_defined(dataset: Path) -> None:
+    write_devices(dataset, device(rack="RK-99"))
+    error = only_error(dataset)
+    assert (error.column, error.message) == ("rack", "rack is not defined in 08_racks.csv")
+
+
+def test_device_rack_must_be_at_its_site(dataset: Path) -> None:
+    write_devices(dataset, device(site="FR-PAR-BO1", rack="RK-02"))
+    assert only_error(dataset).message == (
+        "rack exists, but not at site 'FR-PAR-BO1'; it must be the same site"
+    )
+
+
+def test_device_location_must_match_its_rack(dataset: Path) -> None:
+    write_devices(dataset, device(location="Floor 01", rack="RK-01"))
+    error = only_error(dataset)
+    assert (error.column, error.message) == (
+        "location",
+        "rack 'RK-01' is in location 'Room A', not 'Floor 01'",
+    )
+
+
+def test_device_must_fit_below_the_top_of_its_rack(dataset: Path) -> None:
+    # A 13U device at U35 would need U35 to U47 of a 42U rack.
+    write_devices(
+        dataset, device(device_type="Nexus 9508", rack="RK-01", position="35", face="front")
+    )
+    error = only_error(dataset)
+    assert (error.column, error.message) == (
+        "position",
+        "needs U35 to U47, but rack 'RK-01' is only 42U",
+    )
+
+
+def test_two_devices_cannot_share_a_rack_unit(dataset: Path) -> None:
+    write_devices(dataset, device(rack="RK-01", position="40", face="front"))
+    error = only_error(dataset)
+    assert (error.line, error.message) == (
+        6,
+        "U40 (front) of rack 'RK-01' is already taken by 'LEAF-01'",
+    )
+
+
+def test_full_depth_device_blocks_the_rear_too(dataset: Path) -> None:
+    write_devices(dataset, device(rack="RK-02", position="5", face="rear"))
+    assert only_error(dataset).message == (
+        "U5 (rear) of rack 'RK-02' is already taken by 'SPINE-01'"
+    )
+
+
+def test_zero_u_device_cannot_have_a_position(dataset: Path) -> None:
+    row = device(
+        role="AP", device_type="Catalyst 9130AXI-E", rack="RK-01", position="10", face="front"
+    )
+    write_devices(dataset, row)
+    assert only_error(dataset).message == "a 0U device type cannot have a rack position"
+
+
+def test_rack_units_are_shared_across_device_files(dataset: Path) -> None:
+    # ESX-01 in 17_ is 2U and full depth at U1 of RK-01; a leaf in 16_ already holds U2 front.
+    write_devices(dataset, device(rack="RK-01", position="2", face="front"))
+    error = only_error(dataset)
+    assert (error.file, error.message) == (
+        "17_devices_with_rack_position.csv",
+        "U2 (front) of rack 'RK-01' is already taken by 'NEW-01'",
+    )
+
+
 # --- command line ---------------------------------------------------------------------------
 
 runner = CliRunner()
@@ -923,4 +1292,9 @@ def test_real_dataset_is_clean(data_dir: Path) -> None:
         "13_vlans.csv",
         "14_prefix_scoped.csv",
         "15_prefixes_with_vlan.csv",
+        "03_device_roles.csv",
+        "04_device_platforms.csv",
+        "device_types/",
+        "16_devices_with_rack.csv",
+        "17_devices_with_rack_position.csv",
     }

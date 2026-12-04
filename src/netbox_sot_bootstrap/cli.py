@@ -37,7 +37,8 @@ def validate(
     report = validate_dataset(data_dir)
 
     for name, count in report.rows_checked.items():
-        console.print(f"checked {name}: {count} rows")
+        unit = "files" if name.endswith("/") else "rows"  # a folder, such as device_types/
+        console.print(f"checked {name}: {count} {unit}")
 
     if report.issues:
         table = Table(show_lines=False)
