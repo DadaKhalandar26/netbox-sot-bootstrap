@@ -25,6 +25,11 @@ FOREIGN_KEYS: dict[str, str] = {
     "provider_account": "circuits.provider-accounts",
     "vrf": "ipam.vrfs",
     "vlan": "ipam.vlans",
+    "rack": "dcim.racks",
+    "platform": "dcim.platforms",
+    "device_type": "dcim.device-types",
+    "power_panel": "dcim.power-panels",
+    "power_port": "dcim.power-port-templates",
 }
 # fields whose target depends on the endpoint, as in NetBox ("group" of a site vs of a VLAN)
 FOREIGN_KEYS_BY_ENDPOINT: dict[str, dict[str, str]] = {
@@ -32,8 +37,12 @@ FOREIGN_KEYS_BY_ENDPOINT: dict[str, dict[str, str]] = {
     "dcim.racks": {"role": "dcim.rack-roles"},
     "ipam.vlans": {"group": "ipam.vlan-groups", "role": "ipam.roles"},
     "circuits.circuits": {"type": "circuits.circuit-types"},
+    "dcim.devices": {"role": "dcim.device-roles"},
 }
-CHOICES = frozenset({"status", "form_factor", "width"})
+CHOICES = frozenset(
+    {"status", "form_factor", "width", "face", "type", "supply", "phase", "feed_leg"}
+    | {"poe_mode", "poe_type", "airflow", "weight_unit"}
+)
 
 
 def target_of(endpoint: str, field: str) -> str | None:
@@ -123,8 +132,9 @@ class FakeNetBox:
                 target = self.tables[target_endpoint][value]
                 label = target.get("name") or target.get("model")
                 out[name] = {"id": value, "name": label, "display": label}
-            elif name in CHOICES and value is not None:
-                out[name] = {"value": value, "label": str(value).title()}
+            elif name in CHOICES:
+                # NetBox returns a blank choice (a device with no face) as null.
+                out[name] = {"value": value, "label": str(value).title()} if value else None
             else:
                 out[name] = value
         return out

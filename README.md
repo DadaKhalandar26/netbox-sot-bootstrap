@@ -148,24 +148,31 @@ netbox-sot plan --detailed-exitcode   # exit 0 = NetBox matches data/, 2 = chang
 ```
 
 Both commands run the validator first and stop before any API call if the data has errors.
-The loader currently covers `00_` → `15_`: tenants, site groups, regions, manufacturers,
+The loader currently covers `00_` → `20_`: tenants, site groups, regions, manufacturers,
 device roles, platforms, sites, VLAN groups, locations, rack roles, rack types, racks,
 providers, circuit types, provider accounts, provider networks, circuits, VRFs, IPAM roles,
-VLANs and prefixes (1,690 objects). Later files are added group by group.
+VLANs, prefixes, device types with all their component templates (console ports, power
+ports, power outlets, interfaces, module bays), devices, ESXi hosts, power panels, power
+feeds and PDUs (2,567 objects). Later files are added group by group.
 
 How it works:
 
 - **Ensure, never delete.** Each row is matched to a NetBox object by its natural key: its
-  name; site + name for locations and racks; provider + name for accounts and provider
-  networks; provider + circuit ID for circuits; VLAN group + VID for VLANs; VRF + network for
-  prefixes; the model for rack types. A site prefix's VLAN is its VID in the site's VLAN
-  group, and its site becomes NetBox's scope (`scope_type` / `scope_id`). Missing objects are
+  name; site + name for locations, racks and power panels; provider + name for accounts and
+  provider networks; provider + circuit ID for circuits; VLAN group + VID for VLANs; VRF +
+  network for prefixes; manufacturer + model for device types; device type + name for
+  component templates; site + panel + name for power feeds; the model for rack types. A site
+  prefix's VLAN is its VID in the site's VLAN group, and its site becomes NetBox's scope
+  (`scope_type` / `scope_id`). Missing objects are
   created; objects whose fields differ are updated, sending only the fields that differ;
   everything else is left alone. Objects that exist only in NetBox are never touched.
 - **Names in, IDs out.** References stay names in the data and become IDs only when a request
   is sent. `plan` shows names, and marks a reference to an object it has yet to create `(new)`.
 - **Few requests.** Each endpoint is listed once; creates and updates go in batches of 100.
   Parents are created in an earlier batch than their children (regions, site groups, locations).
+- **Templates before devices.** NetBox copies a device type's component templates onto a
+  device only when the device is created, so every template from the YAML files is loaded
+  before the first device. A template added later never reaches devices that already exist.
 - **Safe to re-run.** If a request fails, the files before it stay loaded; the next run picks
   up where it stopped. A run right after a successful `apply` reports zero changes.
 - **Traceable.** Every write carries the changelog message `netbox-sot apply` (NetBox 4.4+).
@@ -237,7 +244,8 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] Validator covers config contexts and contacts: every file in `data/` is now checked
 - [x] Loader engine: ensure/upsert, dry-run `plan`, per-file change summary; covers `00_` → `08_`
 - [x] Loader covers circuits and IPAM (`09_` → `15_`)
-- [ ] Loader covers `16_` → `30_` (device types, devices, power, cables, virtualization, …)
+- [x] Loader covers device types (all component templates), devices and power (`16_` → `20_`)
+- [ ] Loader covers `21_` → `30_` (port channels, cables, virtualization, wireless, …)
 - [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
 - [ ] CLI complete: `validate` · `plan` · `apply` over every file
 
