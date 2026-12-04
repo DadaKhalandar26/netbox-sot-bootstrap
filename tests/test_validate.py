@@ -19,6 +19,11 @@ MANUFACTURERS_HEADER = "name,slug,description"
 RACK_ROLES_HEADER = "name,slug,color,description"
 RACK_TYPES_HEADER = "manufacturer,model,slug,form_factor,width,u_height,description"
 RACKS_HEADER = "site,name,status,location,tenant,role,rack_type"
+PROVIDERS_HEADER = "name,slug,description"
+CIRCUIT_TYPES_HEADER = "name,slug,description"
+ACCOUNTS_HEADER = "name,account,provider,description"
+NETWORKS_HEADER = "name,provider,description"
+CIRCUITS_HEADER = "cid,provider,type,provider_account,status,commit_rate"
 
 GOOD_REGIONS = [
     "Europe,,europe,Continent",
@@ -45,6 +50,19 @@ GOOD_RACKS = [
     "FR-PAR-DC1,RK-02,active,Floor 01,,Core Networking,Net-Access N-Type",
     "FR-PAR-BO1,RK-01,planned,,,,",  # same name, other site; everything optional left blank
 ]
+GOOD_PROVIDERS = ["Orange,orange,", "NTT,ntt,"]
+GOOD_CIRCUIT_TYPES = ["MPLS,mpls,", "Direct Internet Access,dia,"]
+GOOD_ACCOUNTS = ["ORANGE-FR,FR-001,Orange,", "NTT-JP,JP-001,NTT,"]
+GOOD_NETWORKS = [
+    "Orange IP,Orange,",
+    "Global IP,NTT,",
+    "Global IP,Orange,",  # same name, other provider: allowed
+]
+GOOD_CIRCUITS = [
+    "CIR-001,Orange,MPLS,ORANGE-FR,active,100000",
+    "CIR-001,NTT,Direct Internet Access,NTT-JP,planned,",  # same ID, other provider: allowed
+    "CIR-002,NTT,MPLS,,active,",  # account and commit rate are optional
+]
 
 
 def write(folder: Path, name: str, header: str, rows: list[str], bom: bool = False) -> None:
@@ -61,6 +79,11 @@ def dataset(tmp_path: Path) -> Path:
     write(tmp_path, "07a_rack_roles.csv", RACK_ROLES_HEADER, GOOD_RACK_ROLES)
     write(tmp_path, "07b_rack_types.csv", RACK_TYPES_HEADER, GOOD_RACK_TYPES)
     write(tmp_path, "08_racks.csv", RACKS_HEADER, GOOD_RACKS)
+    write(tmp_path, "09_providers.csv", PROVIDERS_HEADER, GOOD_PROVIDERS)
+    write(tmp_path, "09a_circuit_types.csv", CIRCUIT_TYPES_HEADER, GOOD_CIRCUIT_TYPES)
+    write(tmp_path, "10_provider_accounts.csv", ACCOUNTS_HEADER, GOOD_ACCOUNTS)
+    write(tmp_path, "11_provider_networks.csv", NETWORKS_HEADER, GOOD_NETWORKS)
+    write(tmp_path, "12_circuits.csv", CIRCUITS_HEADER, GOOD_CIRCUITS)
     return tmp_path
 
 
@@ -84,6 +107,11 @@ def test_good_dataset_is_clean(dataset: Path) -> None:
         "07a_rack_roles.csv": 2,
         "07b_rack_types.csv": 2,
         "08_racks.csv": 3,
+        "09_providers.csv": 2,
+        "09a_circuit_types.csv": 2,
+        "10_provider_accounts.csv": 2,
+        "11_provider_networks.csv": 3,
+        "12_circuits.csv": 3,
     }
 
 
@@ -431,6 +459,161 @@ def test_missing_rack_definitions_do_not_cascade(dataset: Path, missing: str) ->
     assert (error.file, error.message) == (missing, "file not found")
 
 
+# --- providers, circuit types, provider accounts and networks -------------------------------
+
+
+def test_duplicate_provider_name(dataset: Path) -> None:
+    write(dataset, "09_providers.csv", PROVIDERS_HEADER, [*GOOD_PROVIDERS, "NTT,ntt-2,"])
+    error = only_error(dataset)
+    assert (error.file, error.line, error.message) == (
+        "09_providers.csv",
+        4,
+        "duplicate provider name, first used on line 3",
+    )
+
+
+def test_duplicate_circuit_type_slug(dataset: Path) -> None:
+    extra = "Point-to-Point,mpls,"
+    write(dataset, "09a_circuit_types.csv", CIRCUIT_TYPES_HEADER, [*GOOD_CIRCUIT_TYPES, extra])
+    assert only_error(dataset).message == "duplicate circuit type slug, first used on line 2"
+
+
+def write_accounts(dataset: Path, *extra: str) -> None:
+    write(dataset, "10_provider_accounts.csv", ACCOUNTS_HEADER, [*GOOD_ACCOUNTS, *extra])
+
+
+def test_account_provider_not_defined(dataset: Path) -> None:
+    write_accounts(dataset, "ATT-US,US-001,AT&T,")
+    error = only_error(dataset)
+    assert (error.file, error.column, error.value, error.message) == (
+        "10_provider_accounts.csv",
+        "provider",
+        "AT&T",
+        "provider is not defined in 09_providers.csv",
+    )
+
+
+def test_account_number_unique_per_provider(dataset: Path) -> None:
+    write_accounts(dataset, "ORANGE-FR-2,FR-001,Orange,")
+    error = only_error(dataset)
+    assert (error.line, error.column) == (4, "account")
+    assert error.message == "duplicate account number for this provider, first used on line 2"
+
+
+def test_account_number_may_repeat_across_providers(dataset: Path) -> None:
+    write_accounts(dataset, "NTT-JP-2,FR-001,NTT,")
+    assert validate_dataset(dataset).issues == []
+
+
+def test_account_name_unique_per_provider(dataset: Path) -> None:
+    write_accounts(dataset, "ORANGE-FR,FR-002,Orange,")
+    error = only_error(dataset)
+    assert (error.line, error.column) == (4, "name")
+    assert "duplicate provider account name for this provider" in error.message
+
+
+def test_network_provider_not_defined(dataset: Path) -> None:
+    extra = "Lumen IP,Lumen,"
+    write(dataset, "11_provider_networks.csv", NETWORKS_HEADER, [*GOOD_NETWORKS, extra])
+    error = only_error(dataset)
+    assert (error.file, error.column, error.value) == (
+        "11_provider_networks.csv",
+        "provider",
+        "Lumen",
+    )
+
+
+def test_network_name_unique_per_provider(dataset: Path) -> None:
+    extra = "Orange IP,Orange,again"
+    write(dataset, "11_provider_networks.csv", NETWORKS_HEADER, [*GOOD_NETWORKS, extra])
+    assert (
+        only_error(dataset).message
+        == "duplicate provider network name for this provider, first used on line 2"
+    )
+
+
+# --- circuits -------------------------------------------------------------------------------
+
+
+def write_circuits(dataset: Path, *extra: str) -> None:
+    write(dataset, "12_circuits.csv", CIRCUITS_HEADER, [*GOOD_CIRCUITS, *extra])
+
+
+def test_circuit_status_uses_netbox_circuit_choices(dataset: Path) -> None:
+    write_circuits(dataset, "CIR-009,NTT,MPLS,,decommissioning,")  # a site status
+    error = only_error(dataset)
+    assert (error.file, error.line, error.column) == ("12_circuits.csv", 5, "status")
+    assert "'decommissioned'" in error.message
+
+
+@pytest.mark.parametrize(
+    ("rate", "message"),
+    [
+        ("0", "greater than or equal to 1"),
+        ("-5", "greater than or equal to 1"),
+        ("10G", "must be a whole number"),
+        ("2147483648", "less than or equal to 2147483647"),
+    ],
+)
+def test_circuit_commit_rate_is_whole_kbps(dataset: Path, rate: str, message: str) -> None:
+    write_circuits(dataset, f"CIR-009,NTT,MPLS,,active,{rate}")
+    error = only_error(dataset)
+    assert (error.column, error.value) == ("commit_rate", rate)
+    assert message in error.message
+
+
+def test_circuit_provider_not_defined_is_one_error(dataset: Path) -> None:
+    write_circuits(dataset, "CIR-009,AT&T,MPLS,ATT-US,active,")
+    error = only_error(dataset)  # the unknown account is not reported as well
+    assert (error.column, error.value, error.message) == (
+        "provider",
+        "AT&T",
+        "provider is not defined in 09_providers.csv",
+    )
+
+
+def test_circuit_type_not_defined(dataset: Path) -> None:
+    write_circuits(dataset, "CIR-009,NTT,Dark Fibre,,active,")
+    error = only_error(dataset)
+    assert (error.column, error.value, error.message) == (
+        "type",
+        "Dark Fibre",
+        "circuit type is not defined in 09a_circuit_types.csv",
+    )
+
+
+def test_circuit_account_must_belong_to_its_provider(dataset: Path) -> None:
+    write_circuits(dataset, "CIR-009,NTT,MPLS,ORANGE-FR,active,")
+    error = only_error(dataset)
+    assert (error.column, error.value) == ("provider_account", "ORANGE-FR")
+    assert error.message == (
+        "provider account belongs to 'Orange', not 'NTT'; it must be the circuit's provider"
+    )
+
+
+def test_circuit_account_not_defined(dataset: Path) -> None:
+    write_circuits(dataset, "CIR-009,NTT,MPLS,NTT-US,active,")
+    assert only_error(dataset).message == (
+        "provider account is not defined in 10_provider_accounts.csv"
+    )
+
+
+def test_duplicate_circuit_id_for_one_provider(dataset: Path) -> None:
+    write_circuits(dataset, "CIR-001,Orange,MPLS,,active,")
+    error = only_error(dataset)
+    assert (error.line, error.column) == (5, "cid")
+    assert error.message == "duplicate circuit ID for this provider, first used on line 2"
+
+
+@pytest.mark.parametrize(
+    "missing", ["09_providers.csv", "09a_circuit_types.csv", "10_provider_accounts.csv"]
+)
+def test_missing_circuit_definitions_do_not_cascade(dataset: Path, missing: str) -> None:
+    (dataset / missing).unlink()
+    error = only_error(dataset)
+    assert (error.file, error.message) == (missing, "file not found")
+
+
 # --- command line ---------------------------------------------------------------------------
 
 runner = CliRunner()
@@ -470,4 +653,9 @@ def test_real_dataset_is_clean(data_dir: Path) -> None:
         "07a_rack_roles.csv",
         "07b_rack_types.csv",
         "08_racks.csv",
+        "09_providers.csv",
+        "09a_circuit_types.csv",
+        "10_provider_accounts.csv",
+        "11_provider_networks.csv",
+        "12_circuits.csv",
     }
