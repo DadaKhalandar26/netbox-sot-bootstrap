@@ -20,7 +20,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
-from netbox_sot_bootstrap.models import Row
+from pydantic import BaseModel
+
 from netbox_sot_bootstrap.netbox import Api, NetBoxError, Record
 from netbox_sot_bootstrap.validate import Report, read_table
 
@@ -44,22 +45,31 @@ class Ref:
         return " / ".join(self.key)
 
 
-Value = str | int | None | Ref
-R = TypeVar("R", bound=Row)
+Value = str | int | float | None | Ref
+R = TypeVar("R", bound=BaseModel)
+# How a record's natural key can name another object it points at: ``(kind, NetBox ID) -> key``.
+# A power feed is unique per panel, and NetBox returns its panel by ID and name only, so the
+# feed's key borrows the panel's own key (site, panel name).
+KeyOf = Callable[[str, int], Key]
 
 
 @dataclass(frozen=True)
 class Spec(Generic[R]):
     """How one data file maps onto one NetBox endpoint."""
 
-    file: str  # a file name in data/, or a pattern such as *_tenants.csv
+    file: str  # a file or folder in data/, or a pattern such as *_tenants.csv
     model: type[R]
-    kind: str  # the name other specs use in a Ref, such as "region"
+    # The name other specs use in a Ref, such as "region". Several files may load one kind
+    # (devices come from three files) if they share its endpoint and keys.
+    kind: str
     endpoint: str  # app.endpoint, such as dcim.regions
     row_key: Callable[[R], Key]  # the natural key of a row ...
-    record_key: Callable[[Record], Key]  # ... and of an object NetBox returns
+    record_key: Callable[[Record, KeyOf], Key]  # ... and of an object NetBox returns
     desired: Callable[[R], dict[str, Value]]  # the fields this row sets, as the API names them
     parent: Callable[[R], Key | None] | None = None  # same-kind parent, created first
+    # Rows from something other than a CSV file (device-type YAML): ``(line, row)`` pairs.
+    read: Callable[[Path], list[tuple[int, R]]] | None = None
+    title: str = ""  # tells apart several specs that read one file, such as "interfaces"
     # For a row that needs another file to say what it means (a site prefix finds its VLAN in
     # the site's VLAN group): builds ``desired`` from the data folder at the start of a run.
     bind: Callable[[Path], Callable[[R], dict[str, Value]]] | None = None
@@ -80,20 +90,34 @@ class Registry:
         self._records: dict[str, dict[Key, Record]] = {}
         self._ambiguous: dict[str, set[Key]] = {}
         self._pending: dict[str, set[Key]] = defaultdict(set)
+        self._keys: dict[str, dict[int, Key]] = {}  # kind -> NetBox ID -> natural key
 
     def _load(self, kind: str) -> dict[Key, Record]:
         if kind not in self._records:
-            endpoint, key_of = self._sources[kind]
+            endpoint, record_key = self._sources[kind]
             found: dict[Key, Record] = {}
+            keys: dict[int, Key] = {}
             ambiguous: set[Key] = set()
             for record in self._api.fetch_all(endpoint):
-                key = key_of(record)
+                key = record_key(record, self.key_of)
                 if key in found:
                     ambiguous.add(key)
                 found[key] = record
+                keys[int(record["id"])] = key
             self._records[kind] = found
+            self._keys[kind] = keys
             self._ambiguous[kind] = ambiguous
         return self._records[kind]
+
+    def key_of(self, kind: str, object_id: int) -> Key:
+        """The natural key of the ``kind`` object NetBox knows by ``object_id``."""
+        self._load(kind)
+        try:
+            return self._keys[kind][int(object_id)]
+        except KeyError:
+            raise LoadError(
+                f"NetBox returned a {kind} with ID {object_id} it does not list"
+            ) from None
 
     def get(self, kind: str, key: Key) -> Record | None:
         records = self._load(kind)
@@ -116,8 +140,13 @@ class Registry:
     def will_create(self, kind: str, key: Key) -> None:
         self._pending[kind].add(key)
 
-    def store(self, kind: str, key: Key, record: Record) -> None:
-        self._load(kind)[key] = record
+    def store(self, kind: str, record: Record) -> None:
+        """Remember an object NetBox just created or updated."""
+        self._load(kind)
+        _, record_key = self._sources[kind]
+        key = record_key(record, self.key_of)
+        self._records[kind][key] = record
+        self._keys[kind][int(record["id"])] = key
         self._pending[kind].discard(key)
 
 
@@ -139,7 +168,7 @@ class Change:
     action: Action
     line: int
     key: Key
-    row: Row = field(repr=False, compare=False)
+    row: BaseModel = field(repr=False, compare=False)
     fields: tuple[FieldChange, ...] = ()
 
     @property
@@ -152,6 +181,11 @@ class FilePlan:
     file: str  # the real file name, such as 00_tenants.csv
     spec: Spec[Any]
     changes: list[Change]
+
+    @property
+    def label(self) -> str:
+        """The file, and what part of it, such as ``device_types (interfaces)``."""
+        return f"{self.file} ({self.spec.title})" if self.spec.title else self.file
 
     def count(self, action: Action) -> int:
         return sum(1 for change in self.changes if change.action is action)
@@ -235,7 +269,8 @@ def plan_file(
         try:
             changes.append(_plan_row(spec, line, row, registry))
         except LoadError as exc:
-            raise LoadError(f"{file}:{line}: {exc}") from None
+            where = f"{file}:{line}" if line else file
+            raise LoadError(f"{where}: {exc}") from None
     return FilePlan(file, spec, changes)
 
 
@@ -287,7 +322,7 @@ def apply_file(api: Api, plan: FilePlan, registry: Registry) -> None:
         payloads = [_payload(spec.desired(change.row), registry) for change in wave]
         for batch in _batches(payloads):
             for record in api.create(spec.endpoint, batch):
-                registry.store(spec.kind, spec.record_key(record), record)
+                registry.store(spec.kind, record)
 
     updates: list[Record] = []
     for change in plan.changes:
@@ -301,7 +336,7 @@ def apply_file(api: Api, plan: FilePlan, registry: Registry) -> None:
         updates.append({"id": existing["id"], **payload})
     for batch in _batches(updates):
         for record in api.update(spec.endpoint, batch):
-            registry.store(spec.kind, spec.record_key(record), record)
+            registry.store(spec.kind, record)
 
 
 # --- whole runs ----------------------------------------------------------------------------------
@@ -336,7 +371,8 @@ def _run(
             result.missing.append(unbound.file)
             continue
         spec = unbound.bound(data_dir)
-        file_plan = plan_file(spec, path.name, read_rows(path, spec.model), registry)
+        rows = spec.read(path) if spec.read else read_rows(path, spec.model)
+        file_plan = plan_file(spec, path.name, rows, registry)
         if apply:
             try:
                 apply_file(api, file_plan, registry)

@@ -544,6 +544,43 @@ class DeviceTypeFile(BaseModel):
     part_number: Annotated[str, StringConstraints(max_length=50)] | None = None
     is_full_depth: bool = True  # NetBox's default: the device blocks both rack faces
     interfaces: list[InterfaceTemplate] = Field(default_factory=list)
+    # Passed to NetBox as they are; NetBox checks the choices when the loader sends them.
+    airflow: str | None = None
+    weight: float | None = None
+    weight_unit: str | None = None
+    description: str | None = None
+    comments: str | None = None
+
+
+class ComponentTemplate(BaseModel):
+    """One component of a device type (an interface, console port, power port, power outlet
+    or module bay), flattened with its device type's manufacturer and model for the loader.
+
+    Only the fields the library files use are modelled; each component kind uses some of them.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    manufacturer: Name
+    model: Name
+    name: DeviceName
+    type: str | None = None
+    label: str | None = None
+    description: str | None = None
+    mgmt_only: bool | None = None  # interfaces
+    poe_mode: str | None = None
+    poe_type: str | None = None
+    maximum_draw: int | None = None  # power ports, in watts
+    allocated_draw: int | None = None
+    power_port: str | None = None  # power outlets: the power port feeding this outlet
+    feed_leg: str | None = None
+    position: str | None = None  # module bays
+
+    @field_validator("position", mode="before")
+    @classmethod
+    def position_as_text(cls, value: Any) -> Any:
+        # YAML reads an unquoted 0 as a number; NetBox stores a module bay position as text.
+        return str(value) if isinstance(value, int | float) else value
 
 
 # --- config contexts: one JSON file per context, in NetBox's own shape ------------------------

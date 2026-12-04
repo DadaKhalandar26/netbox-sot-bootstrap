@@ -105,7 +105,7 @@ def _summary_table(plan: Plan, columns: tuple[str, str, str]) -> Table:
         table.add_column(heading, justify="right")
     for file in plan.files:
         table.add_row(
-            file.file,
+            file.label,
             str(file.count(Action.CREATE)),
             str(file.count(Action.UPDATE)),
             str(file.count(Action.UNCHANGED)),
@@ -116,13 +116,15 @@ def _summary_table(plan: Plan, columns: tuple[str, str, str]) -> Table:
 def _print_details(console: Console, files: list[FilePlan], verbose: bool) -> None:
     for file in files:
         for change in file.changes:
+            # YAML rows (device types and their components) have no line number.
+            where = f"{file.label}:{change.line}" if change.line else file.label
             if change.action is Action.UPDATE:
-                console.print(f"[yellow]~[/] {file.file}:{change.line} {escape(change.label)}")
+                console.print(f"[yellow]~[/] {where} {escape(change.label)}")
                 for f in change.fields:
                     old, new = f.old or "(empty)", f.new or "(empty)"
                     console.print(f"    {f.name}: {escape(old)} -> {escape(new)}")
             elif change.action is Action.CREATE and verbose:
-                console.print(f"[green]+[/] {file.file}:{change.line} {escape(change.label)}")
+                console.print(f"[green]+[/] {where} {escape(change.label)}")
 
 
 def _print_plan(console: Console, plan: Plan, data_dir: Path, verbose: bool) -> None:
@@ -196,7 +198,7 @@ def apply(
 
     def progress(file: FilePlan) -> None:
         created, updated = file.count(Action.CREATE), file.count(Action.UPDATE)
-        console.print(f"{file.file}: {created} created, {updated} updated")
+        console.print(f"{file.label}: {created} created, {updated} updated")
 
     try:
         done = apply_changes(api, data_dir, SPECS, on_file=progress)

@@ -14,15 +14,25 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from netbox_sot_bootstrap.engine import Key, LoadError, Ref, Spec, Value, read_rows
+import yaml
+from pydantic import BaseModel
+
+from netbox_sot_bootstrap.engine import Key, KeyOf, LoadError, Ref, Spec, Value, read_rows
 from netbox_sot_bootstrap.models import (
     CircuitRow,
     CircuitTypeRow,
+    ComponentTemplate,
     DeviceRoleRow,
+    DeviceRow,
+    DeviceTypeFile,
+    DeviceWithPlatformRow,
     IpamRoleRow,
     LocationRow,
     ManufacturerRow,
+    PduRow,
     PlatformRow,
+    PowerFeedRow,
+    PowerPanelRow,
     PrefixRow,
     ProviderAccountRow,
     ProviderNetworkRow,
@@ -45,15 +55,21 @@ from netbox_sot_bootstrap.validate import (
     CIRCUITS,
     CONTAINER_PREFIXES,
     DEVICE_ROLES,
+    DEVICE_TYPES,
+    HOSTS,
     IPAM_ROLES,
     LOCATIONS,
     MANUFACTURERS,
+    PDUS,
     PLATFORMS,
+    POWER_FEEDS,
+    POWER_PANELS,
     PROVIDER_ACCOUNTS,
     PROVIDER_NETWORKS,
     PROVIDERS,
     RACK_ROLES,
     RACK_TYPES,
+    RACKED_DEVICES,
     RACKS,
     REGIONS,
     SITE_PREFIXES,
@@ -75,11 +91,11 @@ def _ref(kind: str, *key: str | None) -> Ref | None:
     return Ref(kind, tuple(parts)) if len(parts) == len(key) else None
 
 
-def _by_name(record: Record) -> Key:
+def _by_name(record: Record, _: KeyOf) -> Key:
     return (str(record["name"]),)
 
 
-def _by_site_and_name(record: Record) -> Key:
+def _by_site_and_name(record: Record, _: KeyOf) -> Key:
     return (str(record["site"]["name"]), str(record["name"]))
 
 
@@ -170,8 +186,12 @@ def _rack(row: RackRow) -> dict[str, Value]:
 # --- circuits --------------------------------------------------------------------------------
 
 
-def _by_provider(record: Record, field: str = "name") -> Key:
-    return (str(record["provider"]["name"]), str(record[field] or ""))
+def _by_provider(record: Record, _: KeyOf) -> Key:
+    return (str(record["provider"]["name"]), str(record["name"] or ""))
+
+
+def _circuit_key(record: Record, _: KeyOf) -> Key:
+    return (str(record["provider"]["name"]), str(record["cid"]))
 
 
 def _provider_account(row: ProviderAccountRow) -> dict[str, Value]:
@@ -208,12 +228,12 @@ def _circuit(row: CircuitRow) -> dict[str, Value]:
 # network. "" stands for "no group" / "the global table" in a key.
 
 
-def _vlan_key(record: Record) -> Key:
+def _vlan_key(record: Record, _: KeyOf) -> Key:
     group = record.get("group")
     return (str(group["name"]) if group else "", str(record["vid"]))
 
 
-def _prefix_key(record: Record) -> Key:
+def _prefix_key(record: Record, _: KeyOf) -> Key:
     vrf = record.get("vrf")
     return (str(vrf["name"]) if vrf else "", str(record["prefix"]))
 
@@ -269,6 +289,166 @@ def _site_prefix(data_dir: Path) -> Callable[[SitePrefixRow], dict[str, Value]]:
         }
 
     return desired
+
+
+# --- device types and their component templates ------------------------------------------------
+# NetBox copies a device type's templates onto a device only when the device is created, so
+# every template is loaded before the first device.
+
+
+def _yaml_files(folder: Path) -> list[dict[str, Any]]:
+    """Every device type file, in path order. The validator has already parsed them."""
+    paths = sorted(p for p in folder.rglob("*") if p.suffix in {".yaml", ".yml"})
+    return [yaml.safe_load(path.read_text(encoding="utf-8-sig")) for path in paths]
+
+
+def _read_device_types(folder: Path) -> list[tuple[int, DeviceTypeFile]]:
+    return [(0, DeviceTypeFile.model_validate(data)) for data in _yaml_files(folder)]
+
+
+def _read_components(section: str) -> Callable[[Path], list[tuple[int, ComponentTemplate]]]:
+    """A reader for one component list, such as ``interfaces`` or ``power-ports``."""
+
+    def read(folder: Path) -> list[tuple[int, ComponentTemplate]]:
+        rows = []
+        for data in _yaml_files(folder):
+            owner = {"manufacturer": data["manufacturer"], "model": data["model"]}
+            for item in data.get(section) or []:
+                rows.append((0, ComponentTemplate.model_validate({**item, **owner})))
+        return rows
+
+    return read
+
+
+def _set(values: dict[str, Value], row: BaseModel, *fields: str) -> dict[str, Value]:
+    """Add each field the row sets; a field the file leaves out is not managed."""
+    for name in fields:
+        value = getattr(row, name)
+        if value is not None:
+            values[name] = value
+    return values
+
+
+def _device_type(row: DeviceTypeFile) -> dict[str, Value]:
+    values: dict[str, Value] = {
+        "manufacturer": Ref("manufacturer", (row.manufacturer,)),
+        "model": row.model,
+        "slug": row.slug,
+        "u_height": row.u_height,
+        "is_full_depth": row.is_full_depth,
+    }
+    fields = ("part_number", "airflow", "weight", "weight_unit", "description", "comments")
+    return _set(values, row, *fields)
+
+
+def _device_type_key(record: Record, _: KeyOf) -> Key:
+    return (str(record["manufacturer"]["name"]), str(record["model"]))
+
+
+def _template_key(record: Record, key_of: KeyOf) -> Key:
+    """(manufacturer, model, name). NetBox returns the device type by ID and model only."""
+    if record.get("device_type"):
+        return (*key_of("device-type", record["device_type"]["id"]), str(record["name"]))
+    # A module type's template (not in the dataset): keyed apart so it never matches a row.
+    return ("module-type", str((record.get("module_type") or {}).get("id")), str(record["name"]))
+
+
+def _component(row: ComponentTemplate) -> dict[str, Value]:
+    values: dict[str, Value] = {
+        "device_type": Ref("device-type", (row.manufacturer, row.model)),
+        "name": row.name,
+    }
+    if row.power_port is not None:
+        values["power_port"] = Ref(
+            "power-port-template", (row.manufacturer, row.model, row.power_port)
+        )
+    fields = ("type", "label", "description", "mgmt_only", "poe_mode", "poe_type")
+    return _set(values, row, *fields, "maximum_draw", "allocated_draw", "feed_leg", "position")
+
+
+def _template_spec(section: str, endpoint: str, title: str) -> Spec[ComponentTemplate]:
+    return Spec(
+        file=DEVICE_TYPES,
+        model=ComponentTemplate,
+        kind=endpoint.removeprefix("dcim.").removesuffix("s"),  # e.g. "interface-template"
+        endpoint=endpoint,
+        row_key=lambda row: (row.manufacturer, row.model, row.name),
+        record_key=_template_key,
+        desired=_component,
+        read=_read_components(section),
+        title=title,
+    )
+
+
+# --- devices and power ---------------------------------------------------------------------------
+
+
+def _device(row: PduRow) -> dict[str, Value]:
+    """A device from any of the three device files; PDUs have no position or platform."""
+    values: dict[str, Value] = {
+        "name": row.name,
+        "role": Ref("device-role", (row.role,)),
+        "device_type": Ref("device-type", (row.manufacturer, row.device_type)),
+        "site": Ref("site", (row.site,)),
+        "location": _ref("location", row.site, row.location),
+        "rack": _ref("rack", row.site, row.rack),
+        "face": _text(row.face),  # NetBox takes "" for "no face", not null
+        "status": row.status,
+        "tenant": _ref("tenant", row.tenant),
+        "description": _text(row.description),
+    }
+    if isinstance(row, DeviceRow):
+        values["position"] = row.position
+    if isinstance(row, DeviceWithPlatformRow):
+        values["platform"] = _ref("platform", row.platform)
+    return values
+
+
+def _device_key(record: Record, _: KeyOf) -> Key:
+    return (str(record["name"] or ""),)  # NetBox allows unnamed devices; the dataset does not
+
+
+def _device_spec(file: str, model: type[PduRow]) -> Spec[Any]:
+    return Spec(
+        file=file,
+        model=model,
+        kind="device",  # one kind for all three files: cables and clusters name devices
+        endpoint="dcim.devices",
+        row_key=_name_only,
+        record_key=_device_key,
+        desired=_device,
+    )
+
+
+def _power_panel(row: PowerPanelRow) -> dict[str, Value]:
+    return {
+        "name": row.name,
+        "site": Ref("site", (row.site,)),
+        "location": _ref("location", row.site, row.location),
+        "description": _text(row.description),
+    }
+
+
+def _power_feed(row: PowerFeedRow) -> dict[str, Value]:
+    # The site and location columns only find the panel and rack; a feed has neither field.
+    return {
+        "name": row.name,
+        "power_panel": Ref("power-panel", (row.site, row.power_panel)),
+        "rack": _ref("rack", row.site, row.rack),
+        "status": row.status,
+        "type": row.type,
+        "supply": row.supply,
+        "phase": row.phase,
+        "voltage": row.voltage,
+        "amperage": row.amperage,
+        "max_utilization": row.max_utilization,
+        "description": _text(row.description),
+    }
+
+
+def _power_feed_key(record: Record, key_of: KeyOf) -> Key:
+    """(site, panel, feed): feed names are unique per panel, panel names per site."""
+    return (*key_of("power-panel", record["power_panel"]["id"]), str(record["name"]))
 
 
 SPECS: tuple[Spec[Any], ...] = (
@@ -371,7 +551,7 @@ SPECS: tuple[Spec[Any], ...] = (
         kind="rack-type",
         endpoint="dcim.rack-types",
         row_key=lambda row: (row.model,),
-        record_key=lambda record: (str(record["model"]),),
+        record_key=lambda record, _: (str(record["model"]),),
         desired=_rack_type,
     ),
     Spec(
@@ -425,7 +605,7 @@ SPECS: tuple[Spec[Any], ...] = (
         kind="circuit",
         endpoint="circuits.circuits",
         row_key=lambda row: (row.provider, row.cid),
-        record_key=lambda record: _by_provider(record, "cid"),
+        record_key=_circuit_key,
         desired=_circuit,
     ),
     Spec(
@@ -476,4 +656,41 @@ SPECS: tuple[Spec[Any], ...] = (
         desired=_prefix,  # replaced by bind(), which knows each site's VLAN group
         bind=_site_prefix,
     ),
+    Spec(
+        file=DEVICE_TYPES,
+        model=DeviceTypeFile,
+        kind="device-type",
+        endpoint="dcim.device-types",
+        row_key=lambda row: (row.manufacturer, row.model),
+        record_key=_device_type_key,
+        desired=_device_type,
+        read=_read_device_types,
+        title="device types",
+    ),
+    _template_spec("console-ports", "dcim.console-port-templates", "console ports"),
+    _template_spec("power-ports", "dcim.power-port-templates", "power ports"),
+    _template_spec("power-outlets", "dcim.power-outlet-templates", "power outlets"),
+    _template_spec("interfaces", "dcim.interface-templates", "interfaces"),
+    _template_spec("module-bays", "dcim.module-bay-templates", "module bays"),
+    _device_spec(RACKED_DEVICES, DeviceWithPlatformRow),
+    _device_spec(HOSTS, DeviceRow),
+    Spec(
+        file=POWER_PANELS,
+        model=PowerPanelRow,
+        kind="power-panel",
+        endpoint="dcim.power-panels",
+        row_key=lambda row: (row.site, row.name),
+        record_key=_by_site_and_name,
+        desired=_power_panel,
+    ),
+    Spec(
+        file=POWER_FEEDS,
+        model=PowerFeedRow,
+        kind="power-feed",
+        endpoint="dcim.power-feeds",
+        row_key=lambda row: (row.site, row.power_panel, row.name),
+        record_key=_power_feed_key,
+        desired=_power_feed,
+    ),
+    _device_spec(PDUS, PduRow),
 )

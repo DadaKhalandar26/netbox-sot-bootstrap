@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -27,20 +29,27 @@ from netbox_sot_bootstrap.specs import SPECS
 
 
 def rows_in(data_dir: Path) -> dict[str, int]:
+    """Rows per spec, by the label the plan shows (``device_types (interfaces)``)."""
     counts = {}
     for spec in SPECS:
         path = find_file(data_dir, spec.file)
         assert path is not None
-        counts[path.name] = len(read_rows(path, spec.model))
+        rows = spec.read(path) if spec.read else read_rows(path, spec.model)
+        counts[f"{path.name} ({spec.title})" if spec.title else path.name] = len(rows)
     return counts
 
 
-@pytest.fixture
-def loaded(data_dir: Path) -> FakeNetBox:
-    """A NetBox that already holds files 00_ → 08_."""
+@pytest.fixture(scope="module")
+def _loaded_once(data_dir: Path) -> FakeNetBox:
     nb = FakeNetBox()
     apply_changes(nb, data_dir, SPECS)
     return nb
+
+
+@pytest.fixture
+def loaded(_loaded_once: FakeNetBox) -> FakeNetBox:
+    """A NetBox that already holds everything the loader covers (a fresh copy per test)."""
+    return copy.deepcopy(_loaded_once)
 
 
 @pytest.fixture
@@ -56,12 +65,22 @@ def data_copy(data_dir: Path, tmp_path: Path) -> Path:
 def test_specs_follow_load_order(data_dir: Path) -> None:
     names = [path.name for spec in SPECS if (path := find_file(data_dir, spec.file))]
     assert len(names) == len(SPECS), "every spec has its file in data/"
-    assert names == sorted(names), "specs must be listed in NN_ file order"
+    numbered = [name for name in names if name[:2].isdigit()]
+    assert numbered == sorted(numbered), "specs must be listed in NN_ file order"
+    # Device types (and their templates) load before the first device that uses them.
+    assert names.index("device_types") < names.index("16_devices_with_rack.csv")
 
 
-def test_specs_have_unique_kinds() -> None:
-    kinds = [spec.kind for spec in SPECS]
-    assert len(kinds) == len(set(kinds))
+def test_specs_sharing_a_kind_share_its_endpoint_and_keys() -> None:
+    by_kind: dict[str, set[tuple[str, object]]] = {}
+    for spec in SPECS:
+        by_kind.setdefault(spec.kind, set()).add((spec.endpoint, spec.record_key))
+    assert all(len(sources) == 1 for sources in by_kind.values())
+    assert [s.file for s in SPECS if s.kind == "device"] == [
+        "16_devices_with_rack.csv",
+        "17_devices_with_rack_position.csv",
+        "20_pdus.csv",
+    ]
 
 
 # --- plan ----------------------------------------------------------------------------------------
@@ -71,12 +90,12 @@ def test_plan_on_empty_netbox_creates_every_row_and_writes_nothing(data_dir: Pat
     nb = FakeNetBox()
     plan = make_plan(nb, data_dir, SPECS)
 
-    assert {f.file: f.count(Action.CREATE) for f in plan.files} == rows_in(data_dir)
+    assert {f.label: f.count(Action.CREATE) for f in plan.files} == rows_in(data_dir)
     assert plan.total(Action.UPDATE) == plan.total(Action.UNCHANGED) == 0
     assert nb.writes == 0
-    # Each spec's endpoint is listed once, however many rows point at it.
+    # Each kind is listed once, however many rows and files point at it.
     listed = [endpoint for method, endpoint, _ in nb.calls if method == "fetch_all"]
-    assert sorted(listed) == sorted(spec.endpoint for spec in SPECS)
+    assert sorted(listed) == sorted({spec.kind: spec.endpoint for spec in SPECS}.values())
 
 
 def test_plan_shows_names_not_ids(data_dir: Path) -> None:
@@ -270,6 +289,109 @@ def test_a_site_without_vlan_group_is_a_load_error(tmp_path: Path) -> None:
 
     with pytest.raises(LoadError, match="site 'NOWHERE' has no VLAN group"):
         spec.desired(row)
+
+
+# --- device types, devices and power -------------------------------------------------------------
+
+
+def _device_type(nb: FakeNetBox, model: str) -> dict[str, Any]:
+    return nb.find("dcim.device-types", model=model)
+
+
+def test_device_types_come_from_the_yaml_files(loaded: FakeNetBox) -> None:
+    pdu = _device_type(loaded, "AP8865")
+    assert pdu["manufacturer"] == loaded.find("dcim.manufacturers", name="APC")["id"]
+    assert (pdu["u_height"], pdu["is_full_depth"], pdu["part_number"]) == (0, False, "AP8865")
+    assert len(loaded.tables["dcim.device-types"]) == 14
+
+
+def test_every_component_template_is_loaded(loaded: FakeNetBox) -> None:
+    pdu = _device_type(loaded, "AP8865")
+    port = loaded.find("dcim.power-port-templates", device_type=pdu["id"], name="Power Port 1")
+    outlet = loaded.find("dcim.power-outlet-templates", device_type=pdu["id"], name="Bank1-C13-1")
+    assert (outlet["power_port"], outlet["feed_leg"]) == (port["id"], "A")
+    assert loaded.find("dcim.console-port-templates", device_type=pdu["id"], name="Serial")
+
+    c9300 = loaded.find("dcim.device-types", slug="cisco-c9300-48p")
+    poe = loaded.find(
+        "dcim.interface-templates", device_type=c9300["id"], name="GigabitEthernet1/0/1"
+    )
+    assert (poe["type"], poe["poe_mode"]) == ("1000base-t", "pse")
+    assert "mgmt_only" not in poe  # the file leaves it out, so NetBox's default stands
+
+    bays = [b for b in loaded.tables["dcim.module-bay-templates"].values() if "position" in b]
+    assert bays and all(isinstance(b["position"], str) for b in bays)
+
+
+def test_templates_are_loaded_before_the_first_device(loaded: FakeNetBox) -> None:
+    # NetBox copies templates onto a device only when the device is created.
+    creates = [e for m, e, _ in loaded.calls if m == "create"]
+    last_template = max(i for i, e in enumerate(creates) if e.endswith("-templates"))
+    assert last_template < creates.index("dcim.devices")
+
+
+def test_devices_land_in_their_rack_position(loaded: FakeNetBox) -> None:
+    site = loaded.find("dcim.sites", name="US-CHI-DC1")
+    rack = loaded.find("dcim.racks", name="RK-US-CHI-DC1-CORE-01", site=site["id"])
+
+    spine = loaded.find("dcim.devices", name="US-CHI-DC1-SPINE-01")
+    assert (spine["rack"], spine["position"], spine["face"]) == (rack["id"], 1, "front")
+    assert spine["platform"] == loaded.find("dcim.platforms", name="Cisco NX-OS")["id"]
+    assert spine["role"] == loaded.find("dcim.device-roles", name="Spine Switch")["id"]
+
+    host = loaded.find("dcim.devices", name="US-CHI-DC1-ESX-01")
+    assert host["device_type"] == _device_type(loaded, "ProLiant DL380 Gen10")["id"]
+    assert "platform" not in host  # 17_ has no platform column, so it is not managed
+
+    pdu = loaded.find("dcim.devices", name="US-CHI-DC1-PDU-1A")
+    assert (pdu["rack"], pdu["face"]) == (rack["id"], "rear")
+    assert "position" not in pdu  # a 0U PDU has a face but no unit
+
+
+def test_a_power_feed_is_known_by_site_panel_and_name(loaded: FakeNetBox) -> None:
+    site = loaded.find("dcim.sites", name="US-CHI-DC1")
+    panel = loaded.find("dcim.power-panels", name="US-CHI-DC1-PWR-PANEL-A", site=site["id"])
+    feed = loaded.find("dcim.power-feeds", name="US-CHI-DC1-FEED-A-CORE-01")
+    rack = loaded.find("dcim.racks", name="RK-US-CHI-DC1-CORE-01", site=site["id"])
+    assert (feed["power_panel"], feed["rack"]) == (panel["id"], rack["id"])
+    assert (feed["supply"], feed["phase"], feed["voltage"], feed["amperage"]) == (
+        "ac",
+        "three-phase",
+        208,
+        30,
+    )
+
+
+def test_a_feed_on_a_same_named_panel_elsewhere_is_not_adopted(data_dir: Path) -> None:
+    nb = FakeNetBox()
+    other = nb.add("dcim.sites", name="ELSEWHERE", slug="elsewhere", status="active")
+    panel = nb.add("dcim.power-panels", name="US-CHI-DC1-PWR-PANEL-A", site=other["id"])
+    stranger = nb.add("dcim.power-feeds", name="US-CHI-DC1-FEED-A-CORE-01", power_panel=panel["id"])
+
+    plan = make_plan(nb, data_dir, SPECS)
+    feeds = next(f for f in plan.files if f.file == "19_power_feeds.csv")
+    assert feeds.count(Action.CREATE) == len(feeds.changes)
+    apply_changes(nb, data_dir, SPECS)
+    assert nb.tables["dcim.power-feeds"][stranger["id"]] == stranger
+
+
+def test_a_moved_device_is_put_back(loaded: FakeNetBox, data_dir: Path) -> None:
+    spine = loaded.find("dcim.devices", name="US-CHI-DC1-SPINE-01")
+    spine["position"] = 30
+
+    plan = make_plan(loaded, data_dir, SPECS)
+    change = next(c for f in plan.files for c in f.changes if c.action is Action.UPDATE)
+    assert change.fields == (FieldChange("position", "30", "1"),)
+    apply_changes(loaded, data_dir, SPECS)
+    assert spine["position"] == 1
+
+
+def test_module_type_templates_are_left_alone(loaded: FakeNetBox, data_dir: Path) -> None:
+    extra = loaded.add(
+        "dcim.interface-templates", name="Gi0/0", type="1000base-t", module_type={"id": 7}
+    )
+    assert not make_plan(loaded, data_dir, SPECS).has_changes
+    assert loaded.tables["dcim.interface-templates"][extra["id"]] == extra
 
 
 # --- errors --------------------------------------------------------------------------------------
