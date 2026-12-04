@@ -21,6 +21,7 @@ from netbox_sot_bootstrap.engine import (
     make_plan,
     read_rows,
 )
+from netbox_sot_bootstrap.models import SitePrefixRow
 from netbox_sot_bootstrap.netbox import NetBoxError, Settings, parse_version
 from netbox_sot_bootstrap.specs import SPECS
 
@@ -73,9 +74,9 @@ def test_plan_on_empty_netbox_creates_every_row_and_writes_nothing(data_dir: Pat
     assert {f.file: f.count(Action.CREATE) for f in plan.files} == rows_in(data_dir)
     assert plan.total(Action.UPDATE) == plan.total(Action.UNCHANGED) == 0
     assert nb.writes == 0
-    # Each endpoint is listed once, however many rows point at it.
+    # Each spec's endpoint is listed once, however many rows point at it.
     listed = [endpoint for method, endpoint, _ in nb.calls if method == "fetch_all"]
-    assert len(listed) == len(set(listed)) == len(SPECS)
+    assert sorted(listed) == sorted(spec.endpoint for spec in SPECS)
 
 
 def test_plan_shows_names_not_ids(data_dir: Path) -> None:
@@ -198,6 +199,77 @@ def test_objects_only_in_netbox_are_left_alone(loaded: FakeNetBox, data_dir: Pat
     assert not make_plan(loaded, data_dir, SPECS).has_changes
     apply_changes(loaded, data_dir, SPECS)
     assert loaded.tables["tenancy.tenants"][extra["id"]] == extra
+
+
+# --- circuits and IPAM ---------------------------------------------------------------------------
+
+
+def test_a_circuit_uses_the_account_of_its_own_provider(loaded: FakeNetBox) -> None:
+    lumen = loaded.find("circuits.providers", name="Lumen")
+    account = loaded.find("circuits.provider-accounts", name="LUMEN-AWS-CC", provider=lumen["id"])
+    circuit = loaded.find("circuits.circuits", cid="CIR-10002-CHI-MPLS")
+    assert (circuit["provider"], circuit["provider_account"]) == (lumen["id"], account["id"])
+    assert circuit["type"] == loaded.find("circuits.circuit-types", name="MPLS")["id"]
+    assert circuit["commit_rate"] == 2_000_000
+
+
+def test_vlans_are_known_by_group_and_vid(loaded: FakeNetBox, data_dir: Path) -> None:
+    group = loaded.find("ipam.vlan-groups", name="US-CHI-DC1-VLANS")
+    vlan = loaded.find("ipam.vlans", vid=10, group=group["id"])
+    assert vlan["name"] == "DEVICE-MGMT-US-CHI-DC1"
+    assert vlan["role"] == loaded.find("ipam.roles", name="Infrastructure")["id"]
+    # VID 10 exists once per site group; each is its own VLAN.
+    tens = [v for v in loaded.tables["ipam.vlans"].values() if v["vid"] == 10]
+    assert len(tens) == len({v["group"] for v in tens}) > 1
+
+
+def test_a_site_prefix_finds_its_vlan_in_its_sites_group(loaded: FakeNetBox) -> None:
+    site = loaded.find("dcim.sites", name="US-CHI-DC1")
+    corp = loaded.find("ipam.vrfs", name="CORP-VRF")
+    prefix = loaded.find("ipam.prefixes", prefix="10.1.1.0/24", vrf=corp["id"])
+    group = loaded.find("ipam.vlan-groups", name="US-CHI-DC1-VLANS")
+    vlan = loaded.find("ipam.vlans", vid=10, group=group["id"])
+    assert (prefix["scope_type"], prefix["scope_id"]) == ("dcim.site", site["id"])
+    assert prefix["vlan"] == vlan["id"]
+
+    container = loaded.find("ipam.prefixes", prefix="10.1.0.0/16", vrf=corp["id"])
+    # 14_ has no site column, so the loader leaves a container's scope to NetBox.
+    assert (container["status"], container.get("scope_type")) == ("container", None)
+
+
+def test_the_same_network_in_another_vrf_is_another_prefix(data_dir: Path) -> None:
+    nb = FakeNetBox()
+    global_copy = nb.add("ipam.prefixes", prefix="10.1.1.0/24", vrf=None, status="active")
+
+    plan = make_plan(nb, data_dir, SPECS)
+    site_prefixes = next(f for f in plan.files if f.file == "15_prefixes_with_vlan.csv")
+    assert site_prefixes.count(Action.CREATE) == len(site_prefixes.changes)
+    apply_changes(nb, data_dir, SPECS)
+    assert nb.tables["ipam.prefixes"][global_copy["id"]] == global_copy
+
+
+def test_a_moved_vlan_is_shown_and_corrected(loaded: FakeNetBox, data_dir: Path) -> None:
+    corp = loaded.find("ipam.vrfs", name="CORP-VRF")
+    prefix = loaded.find("ipam.prefixes", prefix="10.1.1.0/24", vrf=corp["id"])
+    right = prefix["vlan"]
+    prefix["vlan"] = next(v for v in loaded.tables["ipam.vlans"] if v != right)
+
+    plan = make_plan(loaded, data_dir, SPECS)
+    change = next(c for f in plan.files for c in f.changes if c.action is Action.UPDATE)
+    assert [f.name for f in change.fields] == ["vlan"]
+    assert change.fields[0].new == "US-CHI-DC1-VLANS / 10"
+
+    apply_changes(loaded, data_dir, SPECS)
+    assert prefix["vlan"] == right
+
+
+def test_a_site_without_vlan_group_is_a_load_error(tmp_path: Path) -> None:
+    (tmp_path / "06_vlan_groups.csv").write_text("name,slug,site,description\n", "utf-8")
+    spec = next(s for s in SPECS if s.kind == "site-prefix").bound(tmp_path)
+    row = SitePrefixRow(prefix="10.9.9.0/24", status="active", site="NOWHERE", vlan=10)
+
+    with pytest.raises(LoadError, match="site 'NOWHERE' has no VLAN group"):
+        spec.desired(row)
 
 
 # --- errors --------------------------------------------------------------------------------------

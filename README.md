@@ -4,7 +4,7 @@ Load a complete, synthetic global-enterprise NetBox Source of Truth from version
 CSV files. The data is validated before anything touches the API, and every re-run is idempotent.
 
 > **Status: work in progress.** The dataset is complete. The offline validator covers every
-> file (`00_` → `30_`); the loader (`plan` / `apply`) covers `00_` → `08_` so far (see
+> file (`00_` → `30_`); the loader (`plan` / `apply`) covers `00_` → `15_` so far (see
 > [Roadmap](#roadmap)). This is a lab project; nothing here runs in production.
 
 ## The problem
@@ -148,14 +148,18 @@ netbox-sot plan --detailed-exitcode   # exit 0 = NetBox matches data/, 2 = chang
 ```
 
 Both commands run the validator first and stop before any API call if the data has errors.
-The loader currently covers `00_` → `08_`: tenants, site groups, regions, manufacturers,
-device roles, platforms, sites, VLAN groups, locations, rack roles, rack types and racks.
-Later files are added group by group.
+The loader currently covers `00_` → `15_`: tenants, site groups, regions, manufacturers,
+device roles, platforms, sites, VLAN groups, locations, rack roles, rack types, racks,
+providers, circuit types, provider accounts, provider networks, circuits, VRFs, IPAM roles,
+VLANs and prefixes (1,690 objects). Later files are added group by group.
 
 How it works:
 
-- **Ensure, never delete.** Each row is matched to a NetBox object by its natural key (its
-  name; for locations and racks, site + name; for rack types, the model). Missing objects are
+- **Ensure, never delete.** Each row is matched to a NetBox object by its natural key: its
+  name; site + name for locations and racks; provider + name for accounts and provider
+  networks; provider + circuit ID for circuits; VLAN group + VID for VLANs; VRF + network for
+  prefixes; the model for rack types. A site prefix's VLAN is its VID in the site's VLAN
+  group, and its site becomes NetBox's scope (`scope_type` / `scope_id`). Missing objects are
   created; objects whose fields differ are updated, sending only the fields that differ;
   everything else is left alone. Objects that exist only in NetBox are never touched.
 - **Names in, IDs out.** References stay names in the data and become IDs only when a request
@@ -232,7 +236,8 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] Validator covers wireless: WLAN groups and wireless LANs (no data changes needed)
 - [x] Validator covers config contexts and contacts: every file in `data/` is now checked
 - [x] Loader engine: ensure/upsert, dry-run `plan`, per-file change summary; covers `00_` → `08_`
-- [ ] Loader covers `09_` → `30_` (circuits, IPAM, devices, power, cables, virtualization, …)
+- [x] Loader covers circuits and IPAM (`09_` → `15_`)
+- [ ] Loader covers `16_` → `30_` (device types, devices, power, cables, virtualization, …)
 - [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
 - [ ] CLI complete: `validate` · `plan` · `apply` over every file
 

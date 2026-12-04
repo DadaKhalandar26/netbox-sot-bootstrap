@@ -13,19 +13,34 @@ from typing import Any
 
 from netbox_sot_bootstrap.netbox import NetBoxError, Record
 
-# field -> the endpoint it points at; None means the object's own endpoint (a tree parent)
-FOREIGN_KEYS: dict[str, str | None] = {
-    "parent": None,
+# field -> the endpoint it points at, for every endpoint; "parent" is the object's own endpoint
+FOREIGN_KEYS: dict[str, str] = {
     "region": "dcim.regions",
-    "group": "dcim.site-groups",
     "tenant": "tenancy.tenants",
     "manufacturer": "dcim.manufacturers",
     "site": "dcim.sites",
     "location": "dcim.locations",
-    "role": "dcim.rack-roles",
     "rack_type": "dcim.rack-types",
+    "provider": "circuits.providers",
+    "provider_account": "circuits.provider-accounts",
+    "vrf": "ipam.vrfs",
+    "vlan": "ipam.vlans",
+}
+# fields whose target depends on the endpoint, as in NetBox ("group" of a site vs of a VLAN)
+FOREIGN_KEYS_BY_ENDPOINT: dict[str, dict[str, str]] = {
+    "dcim.sites": {"group": "dcim.site-groups"},
+    "dcim.racks": {"role": "dcim.rack-roles"},
+    "ipam.vlans": {"group": "ipam.vlan-groups", "role": "ipam.roles"},
+    "circuits.circuits": {"type": "circuits.circuit-types"},
 }
 CHOICES = frozenset({"status", "form_factor", "width"})
+
+
+def target_of(endpoint: str, field: str) -> str | None:
+    """The endpoint a field of ``endpoint`` points at, or None if it is not a reference."""
+    if field == "parent":
+        return endpoint
+    return FOREIGN_KEYS_BY_ENDPOINT.get(endpoint, {}).get(field) or FOREIGN_KEYS.get(field)
 
 
 class FakeNetBox:
@@ -91,10 +106,9 @@ class FakeNetBox:
     def _clean(self, endpoint: str, payload: Record) -> Record:
         stored = {k: v for k, v in payload.items() if k not in {"changelog_message", "id"}}
         for name, value in stored.items():
-            if name in FOREIGN_KEYS and value is not None:
-                target = FOREIGN_KEYS[name] or endpoint
-                if value not in self.tables[target]:
-                    raise NetBoxError(f"{name}: related object {value} does not exist")
+            target = target_of(endpoint, name)
+            if target is not None and value is not None and value not in self.tables[target]:
+                raise NetBoxError(f"{name}: related object {value} does not exist")
         return stored
 
     def _render(self, endpoint: str, stored: Record) -> Record:
@@ -104,8 +118,9 @@ class FakeNetBox:
             "tags": [],
         }
         for name, value in stored.items():
-            if name in FOREIGN_KEYS and value is not None:
-                target = self.tables[FOREIGN_KEYS[name] or endpoint][value]
+            target_endpoint = target_of(endpoint, name)
+            if target_endpoint is not None and value is not None:
+                target = self.tables[target_endpoint][value]
                 label = target.get("name") or target.get("model")
                 out[name] = {"id": value, "name": label, "display": label}
             elif name in CHOICES and value is not None:
