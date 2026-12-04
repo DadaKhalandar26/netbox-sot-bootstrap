@@ -36,6 +36,20 @@ class Row(BaseModel):
         return value
 
 
+class TenantRow(Row):
+    # Tenant groups are not modelled yet; the dataset does not use them.
+    name: Name
+    slug: Slug
+    description: Description | None = None
+
+
+class SiteGroupRow(Row):
+    name: Name
+    slug: Slug
+    parent: Name | None = None
+    description: Description | None = None
+
+
 class RegionRow(Row):
     name: Name
     slug: Slug

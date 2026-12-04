@@ -13,6 +13,8 @@ from netbox_sot_bootstrap.validate import Issue, Severity, validate_dataset
 REGIONS_HEADER = "name,parent,slug,description"
 SITES_HEADER = "name,slug,status,region,group,tenant,description"
 LOCATIONS_HEADER = "name,site,parent,slug,status,tenant,description"
+TENANTS_HEADER = "name,slug,description"
+SITE_GROUPS_HEADER = "name,slug,parent,description"
 
 GOOD_REGIONS = [
     "Europe,,europe,Continent",
@@ -204,7 +206,7 @@ def test_tenant_without_tenants_file_is_one_warning(dataset: Path) -> None:
 
 
 def test_tenant_checked_once_tenants_file_exists(dataset: Path) -> None:
-    write(dataset, "00_tenants.csv", "name,slug", ["IT Operations,it-operations"])
+    write(dataset, "00_tenants.csv", TENANTS_HEADER, ["IT Operations,it-operations,"])
     rows = [
         GOOD_SITES[0].replace(",,,", ",,IT Operations,"),
         GOOD_SITES[1].replace(",,,", ",,Ops,"),
@@ -215,6 +217,38 @@ def test_tenant_checked_once_tenants_file_exists(dataset: Path) -> None:
         3,
         "Ops",
         "tenant is not defined in 00_tenants.csv",
+    )
+
+
+def test_site_group_checked_once_site_groups_file_exists(dataset: Path) -> None:
+    write(dataset, "00_site_groups.csv", SITE_GROUPS_HEADER, ["Data Center,data-center,,"])
+    rows = [GOOD_SITES[0].replace(",,,", ",Data Center,,"), GOOD_SITES[1].replace(",,,", ",HQ,,")]
+    write(dataset, "05_sites.csv", SITES_HEADER, rows)
+    error = only_error(dataset)
+    assert (error.column, error.value) == ("group", "HQ")
+
+
+def test_tenants_file_is_validated_itself(dataset: Path) -> None:
+    write(dataset, "00_tenants.csv", TENANTS_HEADER, ["Ops,ops,", "Ops 2,ops,"])
+    error = only_error(dataset)
+    assert (error.file, error.line) == ("00_tenants.csv", 3)
+    assert error.message == "duplicate tenant slug, first used on line 2"
+
+
+def test_site_group_parent_must_be_above(dataset: Path) -> None:
+    rows = ["Branch Office,branch-office,Offices,", "Offices,offices,,"]
+    write(dataset, "00_site_groups.csv", SITE_GROUPS_HEADER, rows)
+    error = only_error(dataset)
+    assert error.message == "parent site group is defined further down; move it above this row"
+
+
+def test_two_tenants_files_is_an_error(dataset: Path) -> None:
+    write(dataset, "00_tenants.csv", TENANTS_HEADER, ["Ops,ops,"])
+    write(dataset, "02_tenants.csv", TENANTS_HEADER, ["Ops,ops,"])
+    error = only_error(dataset)
+    assert (error.file, error.message) == (
+        "02_tenants.csv",
+        "more than one tenant file; keep only one",
     )
 
 
@@ -244,13 +278,13 @@ def test_cli_exit_code_2_when_folder_missing(tmp_path: Path) -> None:
 # --- the real dataset -----------------------------------------------------------------------
 
 
-def test_real_dataset_only_has_the_known_region_gap(data_dir: Path) -> None:
-    """Today's only errors: regions whose parent (country/continent) is not defined yet."""
-    errors = validate_dataset(data_dir).errors
-    assert errors, "the region gap is fixed: delete this test and the xfail below"
-    assert {(e.file, e.column) for e in errors} == {("01_regions.csv", "parent")}
-
-
-@pytest.mark.xfail(strict=True, reason="13 parent regions are missing from 01_regions.csv")
 def test_real_dataset_is_clean(data_dir: Path) -> None:
-    assert validate_dataset(data_dir).errors == []
+    report = validate_dataset(data_dir)
+    assert report.issues == [], "\n".join(str(i) for i in report.issues)
+    assert set(report.rows_checked) == {
+        "00_site_groups.csv",
+        "00_tenants.csv",
+        "01_regions.csv",
+        "05_sites.csv",
+        "07_locations.csv",
+    }

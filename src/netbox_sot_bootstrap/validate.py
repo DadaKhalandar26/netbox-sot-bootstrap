@@ -5,7 +5,8 @@ every row against its schema (:mod:`netbox_sot_bootstrap.models`), then checks t
 reference points at an object the dataset defines. It collects every problem and returns them
 all together, so one run shows everything that needs fixing.
 
-Covered so far: regions, sites and locations. More files are added one at a time.
+Covered so far: tenants, site groups, regions, sites and locations. More files are added one
+at a time.
 """
 
 from __future__ import annotations
@@ -20,7 +21,13 @@ from pathlib import Path
 from pydantic import BaseModel, ValidationError
 from pydantic_core import ErrorDetails
 
-from netbox_sot_bootstrap.models import LocationRow, RegionRow, SiteRow
+from netbox_sot_bootstrap.models import (
+    LocationRow,
+    RegionRow,
+    SiteGroupRow,
+    SiteRow,
+    TenantRow,
+)
 
 REGIONS = "01_regions.csv"
 SITES = "05_sites.csv"
@@ -178,10 +185,11 @@ def _claim_unique(
 
 @dataclass
 class Lookup:
-    """Names from a file that other files point at, such as tenants or site groups.
+    """Names from an optional file that other files point at, such as tenants or site groups.
 
-    These files are not in ``data/`` yet. Until one exists, references to it cannot be checked,
-    so they are summed up as a single warning per column instead of one error per row.
+    The file is found by pattern (for example ``*_tenants.csv``) and fully validated itself.
+    If no such file exists, references to it cannot be checked, so they are summed up as a
+    single warning per column instead of one error per row.
     """
 
     what: str
@@ -191,13 +199,17 @@ class Lookup:
     unchecked: dict[tuple[str, str], Counter[str]] = field(default_factory=dict)
 
     @classmethod
-    def find(cls, data_dir: Path, what: str, pattern: str, report: Report) -> Lookup:
+    def find(
+        cls, data_dir: Path, what: str, pattern: str, model: type[BaseModel], report: Report
+    ) -> Lookup:
         matches = sorted(data_dir.glob(pattern))
         if not matches:
             return cls(what, pattern)
-        table = read_table(matches[0], ["name"], report)
-        names = frozenset(row["name"] for _, row in table.rows if row["name"]) if table else None
-        return cls(what, pattern, matches[0].name, names or frozenset())
+        for extra in matches[1:]:
+            report.error(extra.name, 0, "", "", f"more than one {what} file; keep only one")
+        table = load(matches[0], model, report)
+        names = check_tree(table, report, what) if table else set()
+        return cls(what, pattern, matches[0].name, frozenset(names))
 
     def check(self, report: Report, file: str, line: int, column: str, value: str) -> None:
         if not value:
@@ -219,28 +231,32 @@ class Lookup:
             )
 
 
-def check_regions(table: Table, report: Report) -> set[str]:
-    """Regions form a tree inside one file; a parent must appear above its children."""
+def check_tree(table: Table, report: Report, what: str) -> set[str]:
+    """Names and slugs are unique, and an optional ``parent`` is defined above its children.
+
+    Used for regions and site groups (which nest inside their own file) and for tenants
+    (which have no parent column, so only the uniqueness checks apply).
+    """
     every_name = {row["name"] for _, row in table.rows if row["name"]}
     names, slugs = FirstSeen(), FirstSeen()
 
     for line, row in table.rows:
-        name, slug, parent = row["name"], row["slug"], row["parent"]
+        name, slug, parent = row["name"], row["slug"], row.get("parent", "")
         if parent:
             if parent == name:
                 report.error(
-                    table.name, line, "parent", parent, "a region cannot be its own parent"
+                    table.name, line, "parent", parent, f"a {what} cannot be its own parent"
                 )
             elif (parent,) not in names:
                 if parent in every_name:
-                    message = "parent region is defined further down; move it above this row"
+                    message = f"parent {what} is defined further down; move it above this row"
                 else:
-                    message = f"parent region is not defined in {REGIONS}"
+                    message = f"parent {what} is not defined in {table.name}"
                 report.error(table.name, line, "parent", parent, message)
         if name:
-            _claim_unique(report, table, line, names, (name,), "name", "region name")
+            _claim_unique(report, table, line, names, (name,), "name", f"{what} name")
         if slug:
-            _claim_unique(report, table, line, slugs, (slug,), "slug", "region slug")
+            _claim_unique(report, table, line, slugs, (slug,), "slug", f"{what} slug")
 
     return every_name
 
@@ -312,8 +328,8 @@ def check_locations(
 def validate_dataset(data_dir: Path) -> Report:
     """Check ``data_dir`` and return every problem found. Never raises on bad data."""
     report = Report()
-    site_groups = Lookup.find(data_dir, "site group", "*_site_groups.csv", report)
-    tenants = Lookup.find(data_dir, "tenant", "*_tenants.csv", report)
+    site_groups = Lookup.find(data_dir, "site group", "*_site_groups.csv", SiteGroupRow, report)
+    tenants = Lookup.find(data_dir, "tenant", "*_tenants.csv", TenantRow, report)
 
     # When a file is missing or unreadable, references to it are skipped (None) rather than
     # reported row by row: the "file not found" error already says what is wrong.
@@ -321,7 +337,7 @@ def validate_dataset(data_dir: Path) -> Report:
     site_names: set[str] | None = None
 
     if regions := load(data_dir / REGIONS, RegionRow, report):
-        region_names = check_regions(regions, report)
+        region_names = check_tree(regions, report, "region")
     if sites := load(data_dir / SITES, SiteRow, report):
         site_names = check_sites(sites, report, region_names, site_groups, tenants)
     if locations := load(data_dir / LOCATIONS, LocationRow, report):

@@ -33,7 +33,8 @@ A fictional enterprise, sized to behave like a real one.
 
 | Object | Records | File |
 |---|---:|---|
-| Regions (continent → country → city) | 135 | `01_regions.csv` |
+| Tenants / site groups | 1 / 3 | `00_tenants.csv`, `00_site_groups.csv` |
+| Regions (continent → country → state → city) | 148 | `01_regions.csv` |
 | Sites (DC / HQ / branch) | 59 | `05_sites.csv` |
 | Locations (halls, MDFs, IDFs, floors) | 252 | `07_locations.csv` |
 | Racks | 264 | `08_racks.csv` |
@@ -47,10 +48,10 @@ A fictional enterprise, sized to behave like a real one.
 
 The `NN_` prefix *is* the load order: each file only references objects from lower numbers.
 
-**Known gap:** some objects the data references are not defined in `data/` yet. Examples are
-tenants, site groups, rack types and roles, circuit types, VRFs, contacts and contact roles.
-Partial definitions live in `legacy/static_inventory/`. Finding the complete list is the
-validator's first job.
+**Known gap:** the files from `08_` onward still reference objects that `data/` does not
+define yet, such as rack types and roles, circuit types, VRFs, contacts and contact roles.
+Partial definitions live in `legacy/static_inventory/`. The validator covers files one at a
+time, and each new file brings its missing definitions with it.
 
 Background on the naming and addressing plan is in [`docs/dataset.md`](docs/dataset.md).
 
@@ -64,7 +65,7 @@ netbox-sot validate -d path/to/data
 Every problem is reported at once, pointing at the exact file, line and column. Exit code `1`
 means errors, `0` means clean (warnings allowed), `2` means the folder does not exist.
 
-What it checks today (`01_regions`, `05_sites`, `07_locations`):
+What it checks today (`00_tenants`, `00_site_groups`, `01_regions`, `05_sites`, `07_locations`):
 
 | Check | Example error |
 |---|---|
@@ -72,10 +73,10 @@ What it checks today (`01_regions`, `05_sites`, `07_locations`):
 | Required cells filled; slugs `^[-a-z0-9_]+$`; NetBox field lengths | `slug may only contain lowercase letters…` |
 | `status` is a NetBox choice (`planned`, `staging`, `active`, …) | `must be one of 'planned', 'staging', …` |
 | Names and slugs unique (locations: unique **per site**) | `duplicate region slug, first used on line 4` |
-| A region's parent is defined **above** it in the same file | `parent region is not defined in 01_regions.csv` |
-| A site's region exists; a location's site exists | `site is not defined in 05_sites.csv` |
+| A region's or site group's parent is defined **above** it in the same file | `parent region is not defined in 01_regions.csv` |
+| A site's region, group and tenant exist; a location's site and tenant exist | `site is not defined in 05_sites.csv` |
 | A location's parent is at the **same site** | `parent location exists, but not at site …` |
-| Tenants and site groups resolve once their files exist | warning until then: `not checked: no tenant file…` |
+| Only one tenants / site groups file | `more than one tenant file; keep only one` |
 
 Design choices:
 
@@ -84,9 +85,9 @@ Design choices:
 - **No cascades:** if a file is missing, references to it are skipped and reported once.
 - **References use names, not IDs**, because IDs only exist after a load.
 
-On today's data it reports **49 errors**: 13 parent regions (for example *United States*,
-*Europe*, *Asia Pacific*) are used but never defined. That fix is a separate data change, so
-the validator and the data are reviewed independently.
+Its first run found **49 errors**: 13 parent regions (for example *United States*, *Europe*,
+*Asia Pacific*) were used but never defined, and tenants and site groups had no file at all.
+Those were fixed in a separate data change, and CI now runs the validator on every push.
 
 ## Repository layout
 
@@ -127,6 +128,7 @@ Credentials come only from the environment. Copy `.env.example` to `.env`, which
 |---|---|
 | `lint` | `ruff check`, `ruff format --check`, `mypy --strict` on `src/` |
 | `test` | `pytest` on Python 3.11 and 3.12 |
+| `validate data` | `netbox-sot validate`: any data error fails the build |
 | `secrets` | gitleaks scan of the working tree |
 
 Planned: an integration job that starts an ephemeral NetBox (netbox-docker), loads the
@@ -137,8 +139,8 @@ dataset, asserts object counts, and proves a second run changes nothing.
 - [x] Dataset restructured into ordered `data/` files
 - [x] Tooling: packaging, lint, type-check, tests, pre-commit, CI, secret scanning
 - [x] Offline validator for regions, sites, locations: row schemas + reference resolution
-- [ ] Make `data/` self-contained (define every referenced object), then CI fails on bad data
-- [ ] Extend the validator to the remaining files
+- [x] First files self-contained (regions tree, tenants, site groups); CI fails on bad data
+- [ ] Extend the validator to the remaining files, defining what each one references
 - [ ] Idempotent loader: ensure/upsert, dry-run (`plan`) mode, per-file change summary
 - [ ] Integration CI against netbox-docker: load, count, re-run = zero changes
 - [ ] CLI: `validate` · `plan` · `apply`
